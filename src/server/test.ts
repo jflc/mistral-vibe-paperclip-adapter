@@ -5,6 +5,7 @@ import { ensureAbsoluteDirectory, ensureCommandResolvable } from "@paperclipai/a
 import { type } from "../metadata.js";
 import { readConfig } from "./config.js";
 import { buildEnvironment, probeVibe, requiredVibeFlags } from "./runtime.js";
+import { unsupportedExecutionTargetMessage } from "./target.js";
 
 function result(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult {
   const status = checks.some((check) => check.level === "error")
@@ -19,8 +20,13 @@ async function pathExists(value: string): Promise<boolean> {
 
 export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
-  if (ctx.executionTarget && ctx.executionTarget.kind !== "local") {
-    checks.push({ code: "local_target", level: "error", message: "This adapter only runs Vibe on the Paperclip host." });
+  const targetError = unsupportedExecutionTargetMessage(ctx.executionTarget);
+  if (targetError) {
+    checks.push({
+      code: "local_target",
+      level: "error",
+      message: ctx.environmentName ? `[${ctx.environmentName}] ${targetError}` : targetError,
+    });
     return result(checks);
   }
   let config: ReturnType<typeof readConfig>;

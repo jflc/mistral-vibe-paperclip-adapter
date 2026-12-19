@@ -17,6 +17,7 @@ interface Harness {
   cwd: string;
   vibeHome: string;
   capturePath: string;
+  invocationPath: string;
   config: Record<string, unknown>;
 }
 
@@ -39,6 +40,7 @@ async function makeHarness(
   const cwd = path.join(root, "workspace");
   const vibeHome = path.join(root, "vibe-home");
   const capturePath = path.join(root, "captures.ndjson");
+  const invocationPath = path.join(root, "invocations.ndjson");
   await fs.mkdir(cwd, { recursive: true });
   await fs.mkdir(vibeHome, { recursive: true });
   const config = {
@@ -49,14 +51,20 @@ async function makeHarness(
     ...configOverrides,
     env: {
       CAPTURE_PATH: capturePath,
+      FAKE_INVOCATION_PATH: invocationPath,
       MISTRAL_API_KEY: "test-key",
       ...envOverrides,
     },
   };
-  return { root, cwd, vibeHome, capturePath, config };
+  return { root, cwd, vibeHome, capturePath, invocationPath, config };
 }
 
-function makeContext(harness: Harness, sessionParams: Record<string, unknown> | null = null, runId = "run-123") {
+function makeContext(
+  harness: Harness,
+  sessionParams: Record<string, unknown> | null = null,
+  runId = "run-123",
+  contextOverrides: Record<string, unknown> = {},
+) {
   const logs: Array<{ stream: string; chunk: string }> = [];
   const meta: AdapterInvocationMeta[] = [];
   const ctx = {
@@ -78,6 +86,7 @@ function makeContext(harness: Harness, sessionParams: Record<string, unknown> | 
     onMeta: async (value: AdapterInvocationMeta) => {
       meta.push(value);
     },
+    ...contextOverrides,
   } as AdapterExecutionContext;
   return { ctx, logs, meta };
 }
@@ -85,6 +94,11 @@ function makeContext(harness: Harness, sessionParams: Record<string, unknown> | 
 async function captures(harness: Harness): Promise<Capture[]> {
   const content = await fs.readFile(harness.capturePath, "utf8").catch(() => "");
   return content.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as Capture);
+}
+
+async function invocations(harness: Harness): Promise<Array<{ args: string[] }>> {
+  const content = await fs.readFile(harness.invocationPath, "utf8").catch(() => "");
+  return content.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as { args: string[] });
 }
 
 function argValue(capture: Capture | undefined, flag: string): string | undefined {
@@ -208,4 +222,76 @@ test("passes environment diagnostics with a capable fake CLI", async (t) => {
   assert.equal(result.status, "pass");
   assert.equal(result.checks.find((check) => check.code === "capabilities")?.level, "info");
   assert.equal(result.checks.find((check) => check.code === "auth")?.level, "info");
+});
+
+test("rejects remote execution targets before launching the local CLI", async (t) => {
+  const harness = await makeHarness(t);
+  const sandbox = await execute(
+    makeContext(harness, null, "run-123", {
+      executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/remote/workspace" },
+    }).ctx,
+  );
+  assert.equal(sandbox.exitCode, null);
+  assert.equal(sandbox.errorFamily, "configuration");
+  assert.equal(sandbox.errorCode, "unsupported_execution_target");
+  assert.match(sandbox.errorMessage ?? "", /transport: sandbox/);
+  assert.match(sandbox.errorMessage ?? "", /\/remote\/workspace/);
+  const ssh = await execute(
+    makeContext(harness, null, "run-456", {
+      executionTarget: { kind: "remote", transport: "ssh", remoteCwd: "/remote/workspace", spec: {} },
+    }).ctx,
+  );
+  assert.equal(ssh.errorFamily, "configuration");
+  assert.equal(ssh.errorCode, "unsupported_execution_target");
+  assert.match(ssh.errorMessage ?? "", /transport: ssh/);
+  assert.equal((await captures(harness)).length, 0);
+  assert.equal((await invocations(harness)).length, 0);
+});
+
+test("rejects the legacy remote transport before launching the local CLI", async (t) => {
+  const harness = await makeHarness(t);
+  const legacy = await execute(
+    makeContext(harness, null, "run-123", {
+      executionTransport: { remoteExecution: { transport: "ssh" } },
+    }).ctx,
+  );
+  assert.equal(legacy.errorFamily, "configuration");
+  assert.equal(legacy.errorCode, "unsupported_execution_target");
+  assert.match(legacy.errorMessage ?? "", /legacy remote execution transport/);
+  const legacyWithLocalTarget = await execute(
+    makeContext(harness, null, "run-456", {
+      executionTarget: { kind: "local" },
+      executionTransport: { remoteExecution: { transport: "ssh" } },
+    }).ctx,
+  );
+  assert.equal(legacyWithLocalTarget.errorCode, "unsupported_execution_target");
+  assert.equal((await captures(harness)).length, 0);
+  assert.equal((await invocations(harness)).length, 0);
+});
+
+test("fails environment tests for remote targets before probing", async (t) => {
+  const harness = await makeHarness(t);
+  const result = await testEnvironment({
+    companyId: "company-1",
+    adapterType: type,
+    config: harness.config,
+    executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/remote/workspace" },
+    environmentName: "remote-sandbox",
+  });
+  assert.equal(result.status, "fail");
+  const check = result.checks.find((entry) => entry.code === "local_target");
+  assert.equal(check?.level, "error");
+  assert.match(check?.message ?? "", /remote-sandbox/);
+  assert.equal(result.checks.length, 1);
+  assert.equal((await invocations(harness)).length, 0);
+});
+
+test("still executes locally when the target is explicitly local", async (t) => {
+  const harness = await makeHarness(t);
+  const result = await execute(
+    makeContext(harness, null, "run-123", { executionTarget: { kind: "local" } }).ctx,
+  );
+  assert.equal(result.errorMessage, null);
+  assert.equal(result.exitCode, 0);
+  assert.equal((await captures(harness)).length, 1);
 });

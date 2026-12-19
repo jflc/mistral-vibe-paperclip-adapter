@@ -18,6 +18,7 @@ import { isVibeUnknownSessionError, parseVibeExport, parseVibeStreamingOutput, t
 import { buildEnvironment, assertVibeSupport, buildVibeArgs } from "./runtime.js";
 import { canResumeSession, createSessionParams, parseSessionParams, type VibeSessionParams } from "./session.js";
 import { syncSkillsForRun } from "./skills.js";
+import { UnsupportedExecutionTargetError, unsupportedExecutionTargetMessage } from "./target.js";
 
 interface AttemptResult {
   proc: Awaited<ReturnType<typeof runChildProcess>>;
@@ -151,6 +152,8 @@ function toExecutionResult(attempt: AttemptResult, config: VibeAdapterConfig, cl
 }
 
 async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const targetError = unsupportedExecutionTargetMessage(ctx.executionTarget, ctx.executionTransport?.remoteExecution);
+  if (targetError) throw new UnsupportedExecutionTargetError(targetError);
   const config = readConfig(ctx.config);
   await ensureAbsoluteDirectory(config.cwd);
   const env = buildEnvironment(ctx, config);
@@ -178,7 +181,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       signal: null,
       timedOut: false,
       errorMessage: error instanceof Error ? error.message : String(error),
-      errorCode: "vibe_adapter_setup_error",
+      errorCode: error instanceof UnsupportedExecutionTargetError ? "unsupported_execution_target" : "vibe_adapter_setup_error",
       errorFamily: "configuration",
       clearSession: false,
     };
