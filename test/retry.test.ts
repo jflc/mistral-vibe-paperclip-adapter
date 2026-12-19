@@ -17,7 +17,7 @@ function evidence(overrides: Partial<VibeResumeEvidence> = {}): VibeResumeEviden
     resume: true,
     timedOut: false,
     exitCode: 1,
-    hasExportMetadata: false,
+    exportShowsWork: false,
     stdoutCharsObserved: 0,
     unverifiable: false,
     matchedDiagnostic: `Session '${SESSION_ID}' not found`,
@@ -33,7 +33,7 @@ test("assembles stderr diagnostic lines across arbitrary chunk boundaries", () =
   tap.observe("stderr", line.slice(10, 25));
   assert.equal(tap.matchedDiagnostic, null);
   tap.observe("stderr", `${line.slice(25)}\n`);
-  assert.equal(tap.matchedDiagnostic, line);
+  assert.equal(tap.matchedDiagnostic, "session_not_found");
   assert.equal(tap.patternMatched, true);
 });
 
@@ -42,7 +42,7 @@ test("handles CRLF line endings and flushes a trailing partial line on finish", 
   tap.observe("stderr", `Session '${SESSION_ID}' not found\r`);
   assert.equal(tap.matchedDiagnostic, null);
   tap.finish();
-  assert.equal(tap.matchedDiagnostic, `Session '${SESSION_ID}' not found`);
+  assert.equal(tap.matchedDiagnostic, "session_not_found");
 });
 
 test("counts stdout characters across chunks without interpreting content", () => {
@@ -62,6 +62,30 @@ test("matches the pattern but not the diagnostic when another session is named",
   assert.equal(tap.matchedDiagnostic, null);
 });
 
+test("matches the line Vibe prints, whatever the case of the requested id", () => {
+  const id = "123e4567-e89b-42d3-a456-42661417abcd";
+  for (const line of [`Error: Session not found: ${id}`, `Session not found: ${id}`]) {
+    const tap = createAttemptOutputTap(id.toUpperCase());
+    tap.observe("stderr", `${line}\n`);
+    assert.equal(tap.matchedDiagnostic, "session_not_found", line);
+  }
+});
+
+test("rejects lines that mention the requested id without saying it is missing", () => {
+  const lines = [
+    `Failed to load session ${SESSION_ID}: Permission denied`,
+    `Session '${OTHER_SESSION_ID}' not found (referenced by session ${SESSION_ID})`,
+    `Error: Session not found: ${OTHER_SESSION_ID} (parent of ${SESSION_ID})`,
+    `Error: Session not found: ${SESSION_ID} (MISTRAL_API_KEY=example)`,
+  ];
+  for (const line of lines) {
+    const tap = createAttemptOutputTap(SESSION_ID);
+    tap.observe("stderr", `${line}\n`);
+    assert.equal(tap.patternMatched, true, line);
+    assert.equal(tap.matchedDiagnostic, null, line);
+  }
+});
+
 test("never matches diagnostics arriving on stdout, even when ID-tied", () => {
   const tap = createAttemptOutputTap(SESSION_ID);
   tap.observe("stdout", `Session '${SESSION_ID}' not found\n`);
@@ -77,7 +101,7 @@ test("accepts transcript-verified ID-less phrases only when provided", () => {
   assert.equal(strict.matchedDiagnostic, null);
   const allowlisted = createAttemptOutputTap(SESSION_ID, ["failed to load session"]);
   allowlisted.observe("stderr", "Failed to load session\n");
-  assert.equal(allowlisted.matchedDiagnostic, "Failed to load session");
+  assert.equal(allowlisted.matchedDiagnostic, "session_not_found");
 });
 
 test("fails closed when a chunk boundary corrupts a multi-byte character", () => {
@@ -124,7 +148,7 @@ test("retries only on verified missing-session evidence with a clean numeric exi
   assert.equal(shouldRetryMissingSession(evidence({ timedOut: true })), false);
   assert.equal(shouldRetryMissingSession(evidence({ exitCode: 0 })), false);
   assert.equal(shouldRetryMissingSession(evidence({ exitCode: null })), false);
-  assert.equal(shouldRetryMissingSession(evidence({ hasExportMetadata: true })), false);
+  assert.equal(shouldRetryMissingSession(evidence({ exportShowsWork: true })), false);
   assert.equal(shouldRetryMissingSession(evidence({ stdoutCharsObserved: 1 })), false);
   assert.equal(shouldRetryMissingSession(evidence({ unverifiable: true })), false);
   assert.equal(shouldRetryMissingSession(evidence({ matchedDiagnostic: null })), false);
@@ -159,7 +183,7 @@ test("describes the disposition and reason for each outcome class", () => {
   assert.deepEqual(describeResumeDisposition(evidence({ unverifiable: true })), { disposition: "retained", reason: "unverifiable" });
   assert.deepEqual(describeResumeDisposition(evidence({ exitCode: 0 })), { disposition: "retained", reason: "exit_zero" });
   assert.deepEqual(describeResumeDisposition(evidence({ stdoutCharsObserved: 5 })), { disposition: "retained", reason: "stdout_observed" });
-  assert.deepEqual(describeResumeDisposition(evidence({ hasExportMetadata: true })), { disposition: "retained", reason: "export_present" });
+  assert.deepEqual(describeResumeDisposition(evidence({ exportShowsWork: true })), { disposition: "retained", reason: "export_present" });
   assert.deepEqual(describeResumeDisposition(evidence({ matchedDiagnostic: null })), { disposition: "retained", reason: "id_mismatch" });
   assert.deepEqual(describeResumeDisposition(evidence({ matchedDiagnostic: null, patternMatched: false })), { disposition: "retained", reason: "no_diagnostic" });
 });

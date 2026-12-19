@@ -30,9 +30,16 @@ import { canResumeSession, createSessionParams, parseSessionParams, type VibeSes
 import { syncSkillsForRun } from "./skills.js";
 import { UnsupportedExecutionTargetError, unsupportedExecutionTargetMessage } from "./target.js";
 
+interface ExportRead {
+  metadata: VibeExportMetadata | null;
+  /** export.json exists but could not be read or parsed. */
+  unreadable: boolean;
+}
+
 interface AttemptResult {
   proc: Awaited<ReturnType<typeof runChildProcess>>;
   metadata: VibeExportMetadata | null;
+  exportUnreadable: boolean;
   stream: ReturnType<typeof parseVibeStreamingOutput>;
   session: VibeSessionParams;
   tap: AttemptOutputTap;
@@ -75,12 +82,13 @@ function storedSession(ctx: AdapterExecutionContext, config: VibeAdapterConfig):
   return parseSessionParams(createSessionParams(ctx.runtime.sessionId, config.cwd, config.vibeHome));
 }
 
-async function readExport(outputDir: string, sessionId: string): Promise<VibeExportMetadata | null> {
+async function readExport(outputDir: string, sessionId: string): Promise<ExportRead> {
   try {
     const raw = JSON.parse(await fs.readFile(path.join(outputDir, "export.json"), "utf8"));
-    return parseVibeExport(raw, sessionId);
-  } catch {
-    return null;
+    const metadata = parseVibeExport(raw, sessionId);
+    return { metadata, unreadable: metadata === null };
+  } catch (error) {
+    return { metadata: null, unreadable: (error as NodeJS.ErrnoException).code !== "ENOENT" };
   }
 }
 
@@ -120,13 +128,13 @@ async function runAttempt(
       stdin: prompt,
     });
     tap.finish();
-    const [metadata, stream] = await Promise.all([
+    const [{ metadata, unreadable: exportUnreadable }, stream] = await Promise.all([
       readExport(outputDir, sessionId),
       Promise.resolve(parseVibeStreamingOutput(proc.stdout)),
     ]);
     const candidate = createSessionParams(metadata?.sessionId ?? sessionId, config.cwd, config.vibeHome);
     const session = parseSessionParams(candidate) ?? createSessionParams(sessionId, config.cwd, config.vibeHome);
-    return { proc, metadata, stream, session, tap };
+    return { proc, metadata, exportUnreadable, stream, session, tap };
   } finally {
     await fs.rm(outputDir, { recursive: true, force: true });
   }
@@ -180,10 +188,10 @@ function toExecutionResult(attempt: AttemptResult, config: VibeAdapterConfig, op
     clearSession,
   };
   if (dropSessionIdentifiers) {
-    // The attempt failed before producing an export, so its session
-    // identifiers still point at the stale resumed session. Null the legacy
-    // views and omit sessionParams so a host re-save cannot persist the dead
-    // id; the stale id is preserved in resultJson.resumeEvidence.droppedSessionId.
+    // The attempt's session identifiers name a session that does not exist:
+    // a resumed session verified missing, or a new one Vibe never opened. Null
+    // the legacy views and omit sessionParams so a host re-save cannot persist
+    // the dead id; a resumed id stays in resumeEvidence.droppedSessionId.
     result.sessionId = null;
     result.sessionDisplayId = null;
   } else {
@@ -228,7 +236,7 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
     resume,
     timedOut: first.proc.timedOut,
     exitCode: first.proc.exitCode,
-    hasExportMetadata: first.metadata !== null,
+    exportShowsWork: first.exportUnreadable || (first.metadata !== null && !first.metadata.didNotStart),
     stdoutCharsObserved: first.tap.stdoutCharsObserved,
     unverifiable: first.tap.unverifiable,
     matchedDiagnostic: first.tap.matchedDiagnostic,
@@ -238,13 +246,16 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
     const retry = await runAttempt(ctx, config, env, prompt, randomUUID(), false, "-retry");
     return toExecutionResult(retry, config, {
       clearSession: true,
+      dropSessionIdentifiers: retry.metadata?.didNotStart,
       resumeEvidence: summarizeResumeEvidence(evidence, first, sessionId),
     });
   }
   const clear = shouldClearStoredSession(evidence);
+  // A resumed run that never started may still hold a valid session, so only a
+  // new session is dropped on that ground.
   return toExecutionResult(first, config, {
     clearSession: clear,
-    dropSessionIdentifiers: clear,
+    dropSessionIdentifiers: clear || (!resume && first.metadata?.didNotStart),
     resumeEvidence: resume ? summarizeResumeEvidence(evidence, first, clear ? sessionId : null) : null,
   });
 }

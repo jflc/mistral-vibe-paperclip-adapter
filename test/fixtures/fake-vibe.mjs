@@ -47,15 +47,41 @@ if (capturePath) {
   })}\n`);
 }
 
-if (has("--resume") && (process.env.FAKE_UNKNOWN_SESSION === "1" || process.env.FAKE_UNKNOWN_SESSION_NO_ID === "1" || process.env.FAKE_UNKNOWN_SESSION_OTHER_ID === "1")) {
-  if (process.env.FAKE_UNKNOWN_SESSION_NO_ID === "1") {
-    console.error("Failed to load session");
-  } else if (process.env.FAKE_UNKNOWN_SESSION_OTHER_ID === "1") {
-    console.error("Session '999e4567-e89b-42d3-a456-426614174000' not found");
-  } else {
-    console.error(`Session '${value("--resume")}' not found`);
+const outputDir = value("--output-dir");
+
+// What Vibe 3.2.7 writes when a run ends before it opens a session.
+function failBeforeStart(outcome, message) {
+  console.error(`Error: ${message}`);
+  if (process.env.FAKE_BAD_EXPORT === "1") {
+    fs.writeFileSync(path.join(outputDir, "export.json"), "{\"outcome\":");
+  } else if (process.env.FAKE_NO_EXPORT !== "1") {
+    fs.writeFileSync(path.join(outputDir, "export.json"), JSON.stringify({
+      outcome,
+      stop_reason: null,
+      error: { message, code: null },
+      session_id: null,
+      usage: null,
+      cost_usd: null,
+      steps: null,
+      config: null,
+      vibe_version: "3.2.7",
+    }));
   }
   process.exit(1);
+}
+
+if (has("--resume") && (process.env.FAKE_UNKNOWN_SESSION === "1" || process.env.FAKE_UNKNOWN_SESSION_NO_ID === "1" || process.env.FAKE_UNKNOWN_SESSION_OTHER_ID === "1")) {
+  if (process.env.FAKE_UNKNOWN_SESSION_NO_ID === "1") {
+    failBeforeStart("usage_error", "Failed to load session");
+  } else if (process.env.FAKE_UNKNOWN_SESSION_OTHER_ID === "1") {
+    failBeforeStart("usage_error", "Session not found: 999e4567-e89b-42d3-a456-426614174000");
+  } else {
+    failBeforeStart("usage_error", `Session not found: ${value("--resume").toLowerCase()}`);
+  }
+}
+
+if (process.env.FAKE_CONFIG_ERROR === "1") {
+  failBeforeStart("config_error", "Missing MISTRAL_API_KEY environment variable for mistral provider");
 }
 
 if (process.env.FAKE_AUTH_ERROR === "1") {
@@ -74,7 +100,6 @@ if (Number.isFinite(sleepMs) && sleepMs > 0) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sleepMs);
 }
 
-const outputDir = value("--output-dir");
 const sessionId = value("--session-id") ?? value("--resume") ?? "123e4567-e89b-42d3-a456-426614174000";
 const messages = [
   { role: "system", content: "system prompt" },

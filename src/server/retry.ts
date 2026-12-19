@@ -1,4 +1,13 @@
+// Broad: only explains in the evidence why a session was retained.
 const UNKNOWN_SESSION_PATTERN = /(session['"` ]+[^\n]{0,160}not found|no previous sessions found|failed to load session|unknown session|session not found)/i;
+
+// Strict: whole-line missing-session statements, each capturing the session it
+// is about. Only these can authorize a retry or a clear. The first is what Vibe
+// 3.2.7 prints.
+const MISSING_SESSION_PATTERNS = [
+  /^(?:error: )?session not found: ([0-9a-f-]{36})$/i,
+  /^(?:error: )?session '([0-9a-f-]{36})' not found$/i,
+];
 
 /**
  * ID-less diagnostic phrases verified against a recorded real-CLI transcript.
@@ -9,13 +18,15 @@ const UNKNOWN_SESSION_PATTERN = /(session['"` ]+[^\n]{0,160}not found|no previou
 export const VERIFIED_ID_LESS_DIAGNOSTICS: readonly string[] = [];
 
 const MAX_CARRY_CHARS = 64 * 1024;
-const MAX_DIAGNOSTIC_CHARS = 500;
+// Recorded instead of the matched line, which is raw CLI output.
+const MISSING_SESSION_DIAGNOSTIC = "session_not_found";
 
 export interface VibeResumeEvidence {
   resume: boolean;
   timedOut: boolean;
   exitCode: number | null;
-  hasExportMetadata: boolean;
+  /** An export exists that is unreadable or does not say the run never started. */
+  exportShowsWork: boolean;
   stdoutCharsObserved: number;
   unverifiable: boolean;
   matchedDiagnostic: string | null;
@@ -61,14 +72,19 @@ export function createAttemptOutputTap(
   // Phrase containment is case-insensitive, consistent with the pattern.
   const normalizedPhrases = idLessPhrases.map((phrase) => phrase.toLowerCase());
 
+  const requestedId = requestedSessionId.toLowerCase();
+
   const checkDiagnostic = (rawLine: string): void => {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const line = rawLine.trim();
     if (!UNKNOWN_SESSION_PATTERN.test(line)) return;
     patternMatched = true;
     if (matchedDiagnostic !== null) return;
     const normalizedLine = line.toLowerCase();
-    if (line.includes(requestedSessionId) || normalizedPhrases.some((phrase) => normalizedLine.includes(phrase))) {
-      matchedDiagnostic = line.slice(0, MAX_DIAGNOSTIC_CHARS);
+    const namesRequestedSession = MISSING_SESSION_PATTERNS.some(
+      (pattern) => pattern.exec(line)?.[1]?.toLowerCase() === requestedId,
+    );
+    if (namesRequestedSession || normalizedPhrases.some((phrase) => normalizedLine.includes(phrase))) {
+      matchedDiagnostic = MISSING_SESSION_DIAGNOSTIC;
     }
   };
 
@@ -131,8 +147,9 @@ export function createAttemptOutputTap(
  * Positive evidence that the requested session is missing and no work was
  * done: an ID-tied (or transcript-verified ID-less) missing-session diagnostic
  * on the CLI's own stderr channel, zero stdout bytes for the whole attempt,
- * no export, and a trustworthy tap. Both destructive actions (retry, clear)
- * require this evidence; exit semantics differ per action below.
+ * no export that could reflect work, and a trustworthy tap. Both destructive
+ * actions (retry, clear) require this evidence; exit semantics differ per
+ * action below.
  */
 function hasMissingSessionEvidence(evidence: VibeResumeEvidence): boolean {
   return evidence.resume
@@ -140,7 +157,7 @@ function hasMissingSessionEvidence(evidence: VibeResumeEvidence): boolean {
     && !evidence.unverifiable
     && evidence.matchedDiagnostic !== null
     && evidence.stdoutCharsObserved === 0
-    && !evidence.hasExportMetadata;
+    && !evidence.exportShowsWork;
 }
 
 /**
@@ -187,7 +204,7 @@ export function describeResumeDisposition(evidence: VibeResumeEvidence): {
   if (evidence.unverifiable) return { disposition: "retained", reason: "unverifiable" };
   if (evidence.exitCode === 0) return { disposition: "retained", reason: "exit_zero" };
   if (evidence.stdoutCharsObserved > 0) return { disposition: "retained", reason: "stdout_observed" };
-  if (evidence.hasExportMetadata) return { disposition: "retained", reason: "export_present" };
+  if (evidence.exportShowsWork) return { disposition: "retained", reason: "export_present" };
   if (evidence.patternMatched) return { disposition: "retained", reason: "id_mismatch" };
   return { disposition: "retained", reason: "no_diagnostic" };
 }
