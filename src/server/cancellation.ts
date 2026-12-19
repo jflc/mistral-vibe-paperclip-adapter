@@ -27,19 +27,11 @@ function signalGroup(processGroupId: number, signal: NodeJS.Signals): void {
   }
 }
 
-/**
- * Thrown when the Paperclip run is cancelled while the adapter is setting up
- * or between attempts. `providerWorkStarted` records whether a provider
- * process has already spawned, which selects the bootstrap vs post-spawn
- * result shape in execute.ts.
- */
+/** Thrown by the checkpoints of a cancelled run, during setup or between attempts. */
 export class RunCancelledError extends Error {
-  readonly providerWorkStarted: boolean;
-
-  constructor(providerWorkStarted: boolean) {
+  constructor() {
     super("Run cancelled by operator");
     this.name = "RunCancelledError";
-    this.providerWorkStarted = providerWorkStarted;
   }
 }
 
@@ -51,8 +43,6 @@ export interface RunCancellation {
    * checkpoint and the SDK's process registration still terminates the child.
    */
   wrapOnSpawn(inner?: SpawnCallback, options?: { providerWork?: boolean }): SpawnCallback;
-  /** Terminates the run's registered process, or what is left of its group. */
-  terminateActive(): void;
   /**
    * After a cancel, waits for the last spawned process group to empty.
    * Resolves false when members are still there after the SIGKILL escalation.
@@ -84,37 +74,37 @@ export function createRunCancellation(ctx: AdapterExecutionContext, graceSec: nu
   let forced = false;
   let killTimer: NodeJS.Timeout | null = null;
 
-  const escalate = (): void => {
-    killTimer = null;
-    // Re-lookup rather than signaling the captured entry: the process may
-    // have exited and a later process of the same run may hold the key.
+  /** Signals the run's live process or process group. False when none is left. */
+  const signalActive = (signal: NodeJS.Signals): boolean => {
+    // Looked up each time rather than captured: the process may have exited and
+    // a later process of the same run may hold the key.
     const running = runningProcesses.get(ctx.runId);
-    const childAlive = running !== undefined && running.child.exitCode === null && running.child.signalCode === null;
-    if (!childAlive && (processGroupId === null || !groupAlive(processGroupId))) return;
-    forced = true;
-    if (running) signalRunningProcess(running, "SIGKILL");
-    else if (processGroupId !== null) signalGroup(processGroupId, "SIGKILL");
+    if (running && running.child.exitCode === null && running.child.signalCode === null) {
+      signalRunningProcess(running, signal);
+      return true;
+    }
+    if (processGroupId === null || !groupAlive(processGroupId)) return false;
+    signalGroup(processGroupId, signal);
+    return true;
   };
 
   const terminateActive = (): void => {
-    const running = runningProcesses.get(ctx.runId);
-    if (running) signalRunningProcess(running, "SIGTERM");
-    else if (processGroupId !== null && groupAlive(processGroupId)) signalGroup(processGroupId, "SIGTERM");
-    // Between processes, with nothing left behind: nothing to signal.
-    else return;
-    if (killTimer) return;
-    killTimer = setTimeout(escalate, graceMs);
+    // Between processes, with nothing left behind, there is nothing to signal.
+    if (!signalActive("SIGTERM") || killTimer) return;
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      if (signalActive("SIGKILL")) forced = true;
+    }, graceMs);
     killTimer.unref?.();
   };
 
-  const onAbort = (): void => terminateActive();
-  ctx.signal?.addEventListener("abort", onAbort, { once: true });
+  ctx.signal?.addEventListener("abort", terminateActive, { once: true });
   // Close the check/listen race: an already-aborted signal never fires the event.
   if (ctx.signal?.aborted) terminateActive();
 
   return {
     throwIfCancelled() {
-      if (ctx.signal?.aborted) throw new RunCancelledError(providerWorkStarted);
+      if (ctx.signal?.aborted) throw new RunCancelledError();
     },
     wrapOnSpawn(inner, options) {
       return (meta) => {
@@ -123,17 +113,19 @@ export function createRunCancellation(ctx: AdapterExecutionContext, graceSec: nu
         // An undefined inner never throws; a synchronous throw from inner
         // propagates exactly as the direct onSpawn pass-through does today.
         const innerPromise = inner?.(meta) ?? Promise.resolve();
-        // runChildProcess invokes onSpawn synchronously in the same block as
-        // runningProcesses.set (adapter-utils 2026.1214.0), so one macrotask
-        // later the map entry is guaranteed to exist. Re-check the aborted
-        // flag rather than the event: the once-listener may be consumed.
-        setImmediate(() => {
+        // The abort may already be past, with the once-listener consumed, so
+        // check the flag. A process group can be signalled right away. Without
+        // one, only the SDK's map entry reaches the child: runChildProcess
+        // calls onSpawn synchronously in the same block as runningProcesses.set
+        // (adapter-utils 2026.1214.0), so it exists one macrotask later.
+        const terminateIfAborted = (): void => {
           if (ctx.signal?.aborted) terminateActive();
-        });
+        };
+        if (processGroupId === null) setImmediate(terminateIfAborted);
+        else terminateIfAborted();
         return innerPromise;
       };
     },
-    terminateActive,
     async settle() {
       const groupId = processGroupId;
       if (!ctx.signal?.aborted || groupId === null || !groupAlive(groupId)) return true;
@@ -153,7 +145,7 @@ export function createRunCancellation(ctx: AdapterExecutionContext, graceSec: nu
       return forced;
     },
     disarm() {
-      ctx.signal?.removeEventListener("abort", onAbort);
+      ctx.signal?.removeEventListener("abort", terminateActive);
       if (killTimer) {
         clearTimeout(killTimer);
         killTimer = null;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
 import test, { type TestContext } from "node:test";
+import { setImmediate as nextImmediate } from "node:timers/promises";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { runningProcesses } from "@paperclipai/adapter-utils/server-utils";
 import { createRunCancellation, RunCancelledError, type SpawnMeta } from "../src/server/cancellation.js";
@@ -37,41 +38,43 @@ function injectFakeProcess(runId: string): FakeChild {
   return { child, calls };
 }
 
-function cleanup(t: TestContext, runId: string, disarm?: () => void): void {
+function cleanup(t: TestContext, runId: string, disarm: () => void): void {
   t.after(() => {
-    disarm?.();
+    disarm();
     runningProcesses.delete(runId);
   });
 }
 
-test("throwIfCancelled is a no-op until the signal aborts, then throws with the tracker value", (t) => {
+/** A cancellation wired to a signal the test controls, torn down with the test. */
+function setup(t: TestContext, graceSec: number) {
   const controller = new AbortController();
   const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 10);
+  const cancellation = createRunCancellation(ctx, graceSec);
   cleanup(t, runId, () => cancellation.disarm());
+  return { controller, runId, cancellation };
+}
+
+test("throwIfCancelled is a no-op until the signal aborts, then throws with the tracker value", (t) => {
+  const { controller, cancellation } = setup(t, 10);
   cancellation.throwIfCancelled();
   controller.abort();
   assert.throws(
     () => cancellation.throwIfCancelled(),
-    (error: unknown) => error instanceof RunCancelledError && error.providerWorkStarted === false,
+    RunCancelledError,
   );
+  assert.equal(cancellation.providerWorkStarted, false);
 });
 
 test("wrapOnSpawn marks provider work started synchronously", async (t) => {
-  const controller = new AbortController();
-  const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 10);
-  cleanup(t, runId, () => cancellation.disarm());
+  const { controller, cancellation } = setup(t, 10);
   const wrapped = cancellation.wrapOnSpawn(undefined, { providerWork: true });
   assert.equal(cancellation.providerWorkStarted, false);
   const pending = wrapped(fakeMeta());
   assert.equal(cancellation.providerWorkStarted, true);
   await pending;
   controller.abort();
-  assert.throws(
-    () => cancellation.throwIfCancelled(),
-    (error: unknown) => error instanceof RunCancelledError && error.providerWorkStarted === true,
-  );
+  assert.throws(() => cancellation.throwIfCancelled(), RunCancelledError);
+  assert.equal(cancellation.providerWorkStarted, true);
 });
 
 test("wrapOnSpawn with an undefined inner resolves without throwing", async (t) => {
@@ -97,10 +100,7 @@ test("wrapOnSpawn passes meta through and returns the inner promise", async (t) 
 });
 
 test("the deferred re-check kills a child registered after the abort consumed the listener", async (t) => {
-  const controller = new AbortController();
-  const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 60);
-  cleanup(t, runId, () => cancellation.disarm());
+  const { controller, runId, cancellation } = setup(t, 60);
   const wrapped = cancellation.wrapOnSpawn();
   // Schedule the deferred re-check, then abort while the map is still empty:
   // the once-listener fires, finds nothing, and is consumed.
@@ -109,17 +109,26 @@ test("the deferred re-check kills a child registered after the abort consumed th
   // The SDK registers the child in the same synchronous block as onSpawn,
   // before the deferred re-check macrotask runs.
   const fake = injectFakeProcess(runId);
-  await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
+  await nextImmediate();
+  await nextImmediate();
   assert.deepEqual(fake.calls, ["SIGTERM"]);
+});
+
+test("a spawn after the abort signals its process group without waiting", (t) => {
+  const { controller, cancellation } = setup(t, 60);
+  const signals: Array<[number, string | number]> = [];
+  t.mock.method(process, "kill", (pid: number, signal: string | number) => {
+    if (signal !== 0) signals.push([pid, signal]);
+    return true;
+  });
+  controller.abort();
+  void cancellation.wrapOnSpawn()({ ...fakeMeta(), processGroupId: 4242 });
+  assert.deepEqual(signals, [[-4242, "SIGTERM"]]);
 });
 
 test("the abort listener terminates the registered process and escalates after the grace period", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const controller = new AbortController();
-  const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 1);
-  cleanup(t, runId, () => cancellation.disarm());
+  const { controller, runId, cancellation } = setup(t, 1);
   const fake = injectFakeProcess(runId);
   controller.abort();
   assert.deepEqual(fake.calls, ["SIGTERM"]);
@@ -131,10 +140,7 @@ test("the abort listener terminates the registered process and escalates after t
 
 test("disarm removes the listener and clears a pending escalation", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const controller = new AbortController();
-  const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 1);
-  cleanup(t, runId);
+  const { controller, runId, cancellation } = setup(t, 1);
   const fake = injectFakeProcess(runId);
   controller.abort();
   assert.deepEqual(fake.calls, ["SIGTERM"]);
@@ -148,10 +154,7 @@ test("disarm removes the listener and clears a pending escalation", (t) => {
 });
 
 test("abort with no registered process is a no-op", (t) => {
-  const controller = new AbortController();
-  const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 1);
-  cleanup(t, runId, () => cancellation.disarm());
+  const { controller, runId, cancellation } = setup(t, 1);
   controller.abort();
   assert.equal(cancellation.forced, false);
   assert.equal(runningProcesses.get(runId), undefined);
@@ -169,10 +172,7 @@ test("an already-aborted signal terminates the registered process at creation", 
 
 test("does not report a forced stop when the process exited within the grace period", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const controller = new AbortController();
-  const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 1);
-  cleanup(t, runId, () => cancellation.disarm());
+  const { controller, runId, cancellation } = setup(t, 1);
   const fake = injectFakeProcess(runId);
   controller.abort();
   runningProcesses.delete(runId);
@@ -182,20 +182,14 @@ test("does not report a forced stop when the process exited within the grace per
 });
 
 test("settle resolves true when nothing was spawned or the run was not cancelled", async (t) => {
-  const controller = new AbortController();
-  const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 1);
-  cleanup(t, runId, () => cancellation.disarm());
+  const { controller, cancellation } = setup(t, 1);
   assert.equal(await cancellation.settle(), true);
   await cancellation.wrapOnSpawn()({ ...fakeMeta(), processGroupId: 4242 });
   assert.equal(await cancellation.settle(), true);
 });
 
 test("settle gives up on a process group that survives SIGKILL", async (t) => {
-  const controller = new AbortController();
-  const { ctx, runId } = makeCtx(controller.signal);
-  const cancellation = createRunCancellation(ctx, 1);
-  cleanup(t, runId, () => cancellation.disarm());
+  const { controller, cancellation } = setup(t, 1);
   const signals: Array<string | number> = [];
   t.mock.method(process, "kill", (pid: number, signal: string | number) => {
     assert.equal(pid, -4242);

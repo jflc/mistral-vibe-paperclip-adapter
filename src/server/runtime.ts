@@ -86,9 +86,7 @@ export async function assertVibeSupport(
   onSpawn?: SpawnCallback,
 ): Promise<void> {
   await ensureCommandResolvable(config.command, config.cwd, env);
-  // The probe registers under the original run ID (no suffix) so the host's
-  // cancellation lookup finds it; run-scoped processes never overlap because
-  // setup steps are strictly sequential.
+  // The original run ID, so cancellation finds the probe (see cancellation.ts).
   const probe = await probeVibe(config.command, ["--help"], config.cwd, env, runId, onSpawn);
   if (probe.exitCode !== 0) {
     throw new Error(`Vibe --help failed: ${probe.stderr.trim().slice(0, 1000) || `exit code ${probe.exitCode}`}`);

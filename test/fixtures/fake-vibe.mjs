@@ -20,6 +20,11 @@ if (process.env.FAKE_IGNORE_SIGTERM === "1") {
   process.on("SIGTERM", () => {});
 }
 
+function blockFor(name) {
+  const ms = Number(process.env[name]);
+  if (Number.isFinite(ms) && ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 const invocationPath = process.env.FAKE_INVOCATION_PATH;
 if (invocationPath) {
   fs.appendFileSync(invocationPath, `${JSON.stringify({ args })}\n`);
@@ -34,10 +39,7 @@ if (has("--help")) {
   // FAKE_HELP_SLEEP_MS blocks the probe so tests can cancel during it. No
   // signal handler is installed on this path unless FAKE_IGNORE_SIGTERM is
   // set, so the default SIGTERM action kills the sleep.
-  const helpSleepMs = Number(process.env.FAKE_HELP_SLEEP_MS);
-  if (Number.isFinite(helpSleepMs) && helpSleepMs > 0) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, helpSleepMs);
-  }
+  blockFor("FAKE_HELP_SLEEP_MS");
   if (process.env.FAKE_OLD === "1") {
     console.log("usage: vibe --prompt --output --resume --max-turns");
   } else {
@@ -120,10 +122,7 @@ if (process.env.FAKE_STDERR_DIAGNOSTIC) {
   fs.writeSync(2, `${process.env.FAKE_STDERR_DIAGNOSTIC}\n`);
 }
 
-const sleepMs = Number(process.env.FAKE_SLEEP_MS);
-if (Number.isFinite(sleepMs) && sleepMs > 0) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sleepMs);
-}
+blockFor("FAKE_SLEEP_MS");
 
 const sessionId = value("--session-id") ?? value("--resume") ?? "123e4567-e89b-42d3-a456-426614174000";
 const messages = [
