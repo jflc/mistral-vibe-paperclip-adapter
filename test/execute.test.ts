@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
-import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterInvocationMeta, AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { runningProcesses, signalRunningProcess } from "@paperclipai/adapter-utils/server-utils";
 import { execute, type ResumeEvidenceSummary } from "../src/server/execute.js";
 import { createSessionParams } from "../src/server/session.js";
 import { testEnvironment } from "../src/server/test.js";
@@ -92,14 +95,18 @@ function makeContext(
   return { ctx, logs, meta };
 }
 
+/** The non-empty lines of a file; none while it does not exist. */
+async function readRecords(filePath: string): Promise<string[]> {
+  const content = await fs.readFile(filePath, "utf8").catch(() => "");
+  return content.split(/\r?\n/).filter(Boolean);
+}
+
 async function captures(harness: Harness): Promise<Capture[]> {
-  const content = await fs.readFile(harness.capturePath, "utf8").catch(() => "");
-  return content.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as Capture);
+  return (await readRecords(harness.capturePath)).map((line) => JSON.parse(line) as Capture);
 }
 
 async function invocations(harness: Harness): Promise<Array<{ args: string[] }>> {
-  const content = await fs.readFile(harness.invocationPath, "utf8").catch(() => "");
-  return content.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as { args: string[] });
+  return (await readRecords(harness.invocationPath)).map((line) => JSON.parse(line) as { args: string[] });
 }
 
 function argValue(capture: Capture | undefined, flag: string): string | undefined {
@@ -116,6 +123,56 @@ function staleSession(harness: Harness) {
 
 function resumeEvidenceOf(result: Awaited<ReturnType<typeof execute>>): ResumeEvidenceSummary {
   return (result.resultJson?.resumeEvidence ?? {}) as ResumeEvidenceSummary;
+}
+
+function executionCancellationOf(result: AdapterExecutionResult): { state?: string; forced?: boolean } {
+  return (result.resultJson?.executionCancellation ?? {}) as { state?: string; forced?: boolean };
+}
+
+/** Polls an NDJSON file until it holds at least `count` records or the deadline passes. */
+async function waitForRecords(filePath: string, count: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const seen = (await readRecords(filePath)).length;
+    if (seen >= count) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for ${count} record(s) in ${filePath} (saw ${seen})`);
+    }
+    await delay(15);
+  }
+}
+
+/** Fails the test instead of hanging when execute() never settles after a cancel. */
+async function settleWithin<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** A context whose run the test can cancel, reaping any child the test leaves behind. */
+function cancellableContext(
+  t: TestContext,
+  harness: Harness,
+  runId: string,
+  overrides: (controller: AbortController) => Record<string, unknown> = () => ({}),
+  sessionParams: Record<string, unknown> | null = null,
+) {
+  const controller = new AbortController();
+  // A failed test must never leak a 60 s-sleeping fake child.
+  t.after(() => {
+    const running = runningProcesses.get(runId);
+    if (running) signalRunningProcess(running, "SIGKILL");
+  });
+  const context = makeContext(harness, sessionParams, runId, { signal: controller.signal, ...overrides(controller) });
+  return { controller, ...context };
 }
 
 /** The stored session survives and the run is not repeated. */
@@ -440,4 +497,435 @@ test("still executes locally when the target is explicitly local", async (t) => 
   assert.equal(result.errorMessage, null);
   assert.equal(result.exitCode, 0);
   assert.equal((await captures(harness)).length, 1);
+});
+
+test("returns a bootstrap cancellation for a pre-aborted signal without starting any process", async (t) => {
+  const harness = await makeHarness(t);
+  const controller = new AbortController();
+  controller.abort();
+  let readyCalls = 0;
+  const { ctx } = makeContext(harness, null, "run-cancel-pre", {
+    signal: controller.signal,
+    onCancellationReady: async () => {
+      readyCalls += 1;
+    },
+  });
+  const result = await execute(ctx);
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.errorFamily, null);
+  assert.equal(result.clearSession, false);
+  assert.deepEqual(result.executionRecovery, { kind: "bootstrap", providerWorkStarted: false });
+  assert.equal(executionCancellationOf(result).state, "acknowledged");
+  assert.equal(readyCalls, 1);
+  assert.equal((await invocations(harness)).length, 0);
+  assert.equal((await captures(harness)).length, 0);
+});
+
+test("calls onCancellationReady before provider work on a normal run", async (t) => {
+  const harness = await makeHarness(t);
+  let readyCalls = 0;
+  const { ctx } = makeContext(harness, null, "run-ready", {
+    onCancellationReady: async () => {
+      readyCalls += 1;
+    },
+  });
+  const result = await execute(ctx);
+  assert.equal(result.errorMessage, null);
+  assert.equal(result.exitCode, 0);
+  assert.equal(readyCalls, 1);
+  assert.equal((await captures(harness)).length, 1);
+});
+
+test("cancellation during the help probe starts no run", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_HELP_SLEEP_MS: "60000" });
+  const runId = "run-cancel-probe";
+  const { controller, ctx } = cancellableContext(t, harness, runId);
+  const resultPromise = execute(ctx);
+  // The probe writes its invocation record before entering the help sleep.
+  await waitForRecords(harness.invocationPath, 1, 10000);
+  controller.abort();
+  const result = await settleWithin(resultPromise, 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.errorFamily, null);
+  assert.deepEqual(result.executionRecovery, { kind: "bootstrap", providerWorkStarted: false });
+  assert.equal((await invocations(harness)).length, 1);
+  assert.equal((await captures(harness)).length, 0);
+  assert.equal(runningProcesses.get(runId), undefined);
+});
+
+test("cancellation during skill synchronization starts no attempt", async (t) => {
+  const harness = await makeHarness(t, {
+    paperclipRuntimeSkills: [{ key: "example/extra", runtimeName: "../evil", source: "/nonexistent" }],
+  });
+  const runId = "run-cancel-skills";
+  const { ctx } = cancellableContext(t, harness, runId, (controller) => ({
+    onLog: async (stream: "stdout" | "stderr", chunk: string) => {
+      // The unsafe runtime name makes applySkills emit a warning through onLog.
+      if (stream === "stderr" && chunk.includes("[paperclip-skills]")) controller.abort();
+    },
+  }));
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.deepEqual(result.executionRecovery, { kind: "bootstrap", providerWorkStarted: false });
+  assert.equal((await captures(harness)).length, 0);
+  assert.equal((await invocations(harness)).length, 1);
+  assert.equal(runningProcesses.get(runId), undefined);
+});
+
+test("cancellation mid-attempt terminates the process group and settles cleanup before returning", async (t) => {
+  const harness = await makeHarness(t, { graceSec: 10 }, { FAKE_SLEEP_MS: "60000" });
+  const runId = "run-cancel-attempt";
+  const { controller, ctx } = cancellableContext(t, harness, runId);
+  const resultPromise = execute(ctx);
+  // The capture is written after the stdin read and before the sleep, so the
+  // child is confirmed running (past Node bootstrap) when we abort.
+  await waitForRecords(harness.capturePath, 1, 10000);
+  const abortedAt = Date.now();
+  controller.abort();
+  const result = await settleWithin(resultPromise, 10000, "execute");
+  const elapsed = Date.now() - abortedAt;
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.executionRecovery, undefined);
+  assert.equal(result.signal, "SIGTERM");
+  assert.equal(result.timedOut, false);
+  assert.equal(executionCancellationOf(result).forced, false);
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, null);
+  const runs = await captures(harness);
+  assert.equal(runs.length, 1);
+  const outputDir = argValue(runs[0], "--output-dir");
+  assert.ok(outputDir);
+  await assert.rejects(fs.stat(outputDir));
+  assert.equal(runningProcesses.get(runId), undefined);
+  // SIGTERM worked, so the grace-period SIGKILL never fired.
+  assert.ok(elapsed < 5000, `expected fast SIGTERM settle, took ${elapsed}ms`);
+});
+
+test("escalates to SIGKILL after the grace period when the child ignores SIGTERM", async (t) => {
+  const harness = await makeHarness(t, { graceSec: 1 }, { FAKE_SLEEP_MS: "60000", FAKE_IGNORE_SIGTERM: "1" });
+  const runId = "run-cancel-escalate";
+  const { controller, ctx } = cancellableContext(t, harness, runId);
+  const resultPromise = execute(ctx);
+  await waitForRecords(harness.capturePath, 1, 10000);
+  const abortedAt = Date.now();
+  controller.abort();
+  const result = await settleWithin(resultPromise, 15000, "execute");
+  const elapsed = Date.now() - abortedAt;
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.signal, "SIGKILL");
+  assert.equal(result.timedOut, false);
+  assert.equal(executionCancellationOf(result).forced, true);
+  assert.equal((await captures(harness)).length, 1);
+  assert.equal(runningProcesses.get(runId), undefined);
+  // The no-op handler makes the child survive SIGTERM; only the adapter's
+  // grace-period escalation kills it.
+  assert.ok(elapsed >= 900, `expected escalation after ~1s grace, took ${elapsed}ms`);
+  assert.ok(elapsed < 15000, `escalation took too long: ${elapsed}ms`);
+});
+
+async function assertProcessExits(pid: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+      return;
+    }
+    assert.ok(Date.now() < deadline, `process ${pid} is still running`);
+    await delay(15);
+  }
+}
+
+/** Gives the fake CLI a tool-like subprocess that ignores SIGTERM. Returns the file holding its pid. */
+async function useStubbornChild(t: TestContext, harness: Harness): Promise<string> {
+  // Not under harness.root, which is removed before this cleanup runs.
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "vibe-stubborn-"));
+  const pidFile = path.join(directory, "pid");
+  (harness.config.env as Record<string, string>).FAKE_STUBBORN_CHILD_PIDFILE = pidFile;
+  t.after(async () => {
+    const pid = Number((await readRecords(pidFile))[0]);
+    try {
+      if (pid) process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  return pidFile;
+}
+
+test("kills a tool subprocess that ignores SIGTERM before acknowledging cancellation", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const harness = await makeHarness(t, { graceSec: 1 }, { FAKE_SLEEP_MS: "60000" });
+  const pidFile = await useStubbornChild(t, harness);
+  const { controller, ctx } = cancellableContext(t, harness, "run-cancel-subprocess");
+  const resultPromise = execute(ctx);
+  // Aborting before the pid is written could signal the subprocess before its trap exists.
+  await waitForRecords(pidFile, 1, 10000);
+  const pid = Number((await fs.readFile(pidFile, "utf8")).trim());
+  const abortedAt = Date.now();
+  controller.abort();
+  const result = await settleWithin(resultPromise, 10000, "execute");
+  const elapsed = Date.now() - abortedAt;
+  await assertProcessExits(pid, 2000);
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(executionCancellationOf(result).state, "acknowledged");
+  assert.equal(executionCancellationOf(result).forced, true);
+  assert.ok(elapsed >= 900, `expected escalation after ~1s grace, took ${elapsed}ms`);
+});
+
+test("cancellation between attempts prevents the fresh-session retry", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1" });
+  const runId = "run-cancel-between";
+  let metaCalls = 0;
+  const { ctx } = cancellableContext(t, harness, runId, (controller) => ({
+    onMeta: async () => {
+      metaCalls += 1;
+      // onMeta fires once per attempt, before the pre-spawn checkpoint.
+      if (metaCalls === 2) controller.abort();
+    },
+  }), staleSession(harness));
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.executionRecovery, undefined);
+  assert.equal(result.clearSession, true);
+  assert.equal(result.sessionId, null);
+  assert.equal(result.sessionParams, undefined);
+  assert.equal(resumeEvidenceOf(result).droppedSessionId, STALE_SESSION_ID);
+  // The retry never spawned: only the probe and the first attempt ran.
+  assert.equal((await captures(harness)).length, 1);
+  assert.equal((await invocations(harness)).length, 2);
+  assert.equal(runningProcesses.get(runId), undefined);
+});
+
+test("cancellation during a silent fresh-session retry drops the dead session and stores none", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_SLEEP_MS: "60000" });
+  const runId = "run-cancel-retry";
+  const { controller, ctx } = cancellableContext(t, harness, runId, undefined, staleSession(harness));
+  const resultPromise = execute(ctx);
+  // Attempt 1 fails fast on the unknown-session branch (before the sleep) but
+  // still writes its capture; the retry writes the second capture, then sleeps.
+  await waitForRecords(harness.capturePath, 2, 15000);
+  controller.abort();
+  const result = await settleWithin(resultPromise, 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.signal, "SIGTERM");
+  assert.equal(result.clearSession, true);
+  assert.equal(result.sessionId, null);
+  assert.equal(result.sessionParams, undefined);
+  assert.equal((await captures(harness)).length, 2);
+  assert.equal((await invocations(harness)).length, 3);
+  assert.equal(runningProcesses.get(runId), undefined);
+});
+
+test("preserves the stored session when a resume attempt is cancelled after a missing-session diagnostic", async (t) => {
+  const harness = await makeHarness(t, {}, {
+    FAKE_STDERR_DIAGNOSTIC: `Session '${STALE_SESSION_ID}' not found`,
+    FAKE_SLEEP_MS: "60000",
+    FAKE_NO_EXPORT: "1",
+  });
+  const runId = "run-cancel-diagnostic";
+  const { ctx } = cancellableContext(t, harness, runId, (controller) => ({
+    onLog: async (stream: "stdout" | "stderr", chunk: string) => {
+      // The diagnostic is written before the sleep; the adapter's tap observes
+      // it before this callback runs, so the evidence exists in-process.
+      if (stream === "stderr" && chunk.includes("not found")) controller.abort();
+    },
+  }), staleSession(harness));
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.signal, "SIGTERM");
+  // Same evidence clears the session on the timeout path; a cancel preserves it.
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, STALE_SESSION_ID);
+  assert.equal(runningProcesses.get(runId), undefined);
+});
+
+test("kills a child whose spawn raced with cancellation and tolerates a double abort", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_SLEEP_MS: "60000" });
+  const runId = "run-cancel-race";
+  const { ctx } = cancellableContext(t, harness, runId, (controller) => ({
+    onSpawn: async () => {
+      // onSpawn fires synchronously before the SDK registers the child, so the
+      // abort listener finds no map entry and must reach the child through its
+      // process group (on Windows, through the wrapper's deferred re-check).
+      // Assertions deliberately ignore child-side records:
+      // the child may die during Node bootstrap before executing any JS.
+      controller.abort();
+      controller.abort();
+    },
+  }));
+  // Were the child missed, it would sleep 60 s.
+  const result = await settleWithin(execute(ctx), 15000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.executionRecovery, undefined);
+  assert.equal(runningProcesses.get(runId), undefined);
+});
+
+test("reports cancellation over a concurrent timeout while keeping timedOut factual", async (t) => {
+  const harness = await makeHarness(
+    t,
+    { timeoutSec: 4, graceSec: 5 },
+    { FAKE_SLEEP_MS: "60000", FAKE_IGNORE_SIGTERM: "1" },
+  );
+  const runId = "run-cancel-timeout";
+  const { controller, ctx } = cancellableContext(t, harness, runId);
+  const resultPromise = execute(ctx);
+  await waitForRecords(harness.capturePath, 1, 10000);
+  controller.abort();
+  // Timeline: adapter SIGTERM at abort (survived); SDK timeout at 4 s sets
+  // timedOut and SIGTERMs (survived); the adapter's SIGKILL lands at
+  // abort+5 s, before the SDK's own SIGKILL at 9 s. The fake CLI therefore has
+  // up to 4 s to start.
+  const result = await settleWithin(resultPromise, 20000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.timedOut, true);
+  assert.equal(result.signal, "SIGKILL");
+  assert.equal(executionCancellationOf(result).forced, true);
+  assert.equal(result.executionRecovery, undefined);
+  assert.equal(runningProcesses.get(runId), undefined);
+});
+
+/** Resolves once the CLI process has exited, while the SDK may still be draining its output. */
+async function childExited(runId: string): Promise<void> {
+  const child = runningProcesses.get(runId)?.child;
+  if (child && child.exitCode === null && child.signalCode === null) await once(child, "exit");
+}
+
+test("keeps usage, cost and the new session when cancelled after the export is written", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_SLEEP_AFTER_EXPORT_MS: "60000" });
+  const runId = "run-cancel-exported";
+  const { controller, ctx, meta } = cancellableContext(t, harness, runId);
+  const resultPromise = execute(ctx);
+  await waitForRecords(harness.capturePath, 1, 10000);
+  const outputDir = argValue((await captures(harness))[0], "--output-dir");
+  assert.ok(outputDir);
+  await waitForRecords(path.join(outputDir, "export.json"), 1, 10000);
+  controller.abort();
+  const result = await settleWithin(resultPromise, 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.errorFamily, null);
+  assert.equal(result.executionRecovery, undefined);
+  assert.equal(executionCancellationOf(result).state, "acknowledged");
+  assert.deepEqual(result.usage, { inputTokens: 123, outputTokens: 45, cachedInputTokens: 6 });
+  assert.equal(result.usageBasis, "per_run");
+  assert.equal(result.costUsd, 0.25);
+  assert.equal(result.provider, "mistral");
+  assert.equal(result.model, "fake-model");
+  assert.equal(result.summary, "Done");
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, meta[0]?.context?.sessionId);
+  assert.equal(result.sessionParams?.sessionId, result.sessionId);
+  assert.equal(JSON.stringify(result).includes("do-not-return"), false);
+});
+
+test("returns the new session when a fresh run is cancelled after producing output", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_SLEEP_AFTER_OUTPUT_MS: "60000" });
+  const runId = "run-cancel-output";
+  const { ctx, meta } = cancellableContext(t, harness, runId, (controller) => ({
+    onLog: async (stream: "stdout" | "stderr") => {
+      if (stream === "stdout") controller.abort();
+    },
+  }));
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, meta[0]?.context?.sessionId);
+  assert.equal(result.usage, undefined);
+});
+
+test("replaces the dead session with the retry's when cancelled after the retry produced output", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_SLEEP_AFTER_OUTPUT_MS: "60000" });
+  const runId = "run-cancel-retry-output";
+  const { ctx, meta } = cancellableContext(t, harness, runId, (controller) => ({
+    onLog: async (stream: "stdout" | "stderr") => {
+      if (stream === "stdout") controller.abort();
+    },
+  }), staleSession(harness));
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.clearSession, true);
+  assert.notEqual(result.sessionId, STALE_SESSION_ID);
+  assert.equal(result.sessionId, meta[1]?.context?.sessionId);
+  assert.equal(resumeEvidenceOf(result).disposition, "retried");
+});
+
+test("drops a verified-missing session when cancelled while its failed attempt drains", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_NO_EXPORT: "1" });
+  const runId = "run-cancel-draining";
+  const { ctx } = cancellableContext(t, harness, runId, (controller) => ({
+    onLog: async (stream: "stdout" | "stderr", chunk: string) => {
+      if (stream !== "stderr" || !chunk.includes("Session not found")) return;
+      await childExited(runId);
+      controller.abort();
+    },
+  }), staleSession(harness));
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.clearSession, true);
+  assert.equal(result.sessionId, null);
+  assert.equal(executionCancellationOf(result).forced, false);
+  assert.equal((await captures(harness)).length, 1);
+});
+
+test("kills a leftover subprocess when cancelled after the CLI has already exited", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const harness = await makeHarness(t, { graceSec: 1 });
+  const pidFile = await useStubbornChild(t, harness);
+  const runId = "run-cancel-leftover";
+  const { controller, ctx } = cancellableContext(t, harness, runId);
+  const readFile = fs.readFile;
+  let registeredAtAbort: unknown = "not aborted";
+  t.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+    // The export is read after the SDK has dropped the run's process entry.
+    if (String(args[0]).endsWith("export.json")) {
+      registeredAtAbort = runningProcesses.get(runId);
+      controller.abort();
+    }
+    return readFile(...args);
+  });
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(registeredAtAbort, undefined);
+  await assertProcessExits(Number(await readFile(pidFile, "utf8")), 2000);
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(executionCancellationOf(result).forced, true);
+  assert.equal(result.costUsd, 0.25);
+});
+
+test("does not report a retry that was cancelled before its invocation", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1" });
+  const { controller, ctx, meta } = cancellableContext(
+    t, harness, "run-cancel-before-meta", undefined, staleSession(harness),
+  );
+  const mkdtemp = fs.mkdtemp;
+  const outputDirs: string[] = [];
+  t.mock.method(fs, "mkdtemp", async (prefix: string) => {
+    const directory = await mkdtemp(prefix);
+    if (prefix.endsWith("paperclip-vibe-") && outputDirs.push(directory) === 2) controller.abort();
+    return directory;
+  });
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.clearSession, true);
+  assert.equal(meta.length, 1);
+  assert.equal(outputDirs.length, 2);
+  for (const directory of outputDirs) await assert.rejects(fs.stat(directory));
+});
+
+test("logs a redacted warning for an error that coincides with a cancel", async (t) => {
+  const harness = await makeHarness(t);
+  const { ctx, logs } = cancellableContext(t, harness, "run-cancel-error", (controller) => ({
+    onMeta: async () => {
+      controller.abort();
+      throw new Error("could not record invocation: Authorization: Bearer example-credential");
+    },
+  }));
+  const result = await execute(ctx);
+  assert.equal(result.errorCode, "cancelled");
+  const warning = logs.find((entry) => entry.chunk.startsWith("[paperclip-vibe]"));
+  assert.match(warning?.chunk ?? "", /could not record invocation/);
+  assert.equal(warning?.chunk.includes("example-credential"), false);
 });

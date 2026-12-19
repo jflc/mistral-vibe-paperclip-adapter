@@ -8,6 +8,7 @@ import {
   sanitizeInheritedPaperclipEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import type { VibeAdapterConfig } from "./config.js";
+import type { SpawnCallback } from "./cancellation.js";
 
 function stringValue(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -60,19 +61,33 @@ export function requiredVibeFlags(config: VibeAdapterConfig): string[] {
   return flags;
 }
 
-export async function probeVibe(command: string, args: string[], cwd: string, env: Record<string, string>, runId: string) {
+export async function probeVibe(
+  command: string,
+  args: string[],
+  cwd: string,
+  env: Record<string, string>,
+  runId: string,
+  onSpawn?: SpawnCallback,
+) {
   return runChildProcess(runId, command, args, {
     cwd,
     env,
     timeoutSec: 15,
     graceSec: 2,
     onLog: async () => {},
+    onSpawn,
   });
 }
 
-export async function assertVibeSupport(config: VibeAdapterConfig, env: Record<string, string>, runId: string): Promise<void> {
+export async function assertVibeSupport(
+  config: VibeAdapterConfig,
+  env: Record<string, string>,
+  runId: string,
+  onSpawn?: SpawnCallback,
+): Promise<void> {
   await ensureCommandResolvable(config.command, config.cwd, env);
-  const probe = await probeVibe(config.command, ["--help"], config.cwd, env, `${runId}-help`);
+  // The original run ID, so cancellation finds the probe (see cancellation.ts).
+  const probe = await probeVibe(config.command, ["--help"], config.cwd, env, runId, onSpawn);
   if (probe.exitCode !== 0) {
     throw new Error(`Vibe --help failed: ${probe.stderr.trim().slice(0, 1000) || `exit code ${probe.exitCode}`}`);
   }
