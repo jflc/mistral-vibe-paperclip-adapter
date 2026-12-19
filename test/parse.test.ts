@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isVibeUnknownSessionError, parseVibeExport, parseVibeStreamingOutput } from "../src/server/parse.js";
+import { parseVibeExport, parseVibeStreamingOutput } from "../src/server/parse.js";
 
 test("parses streaming messages and selects the final assistant response", () => {
   const lines = [
@@ -38,16 +38,25 @@ test("parses snake_case export metadata without retaining effective config", () 
   assert.equal(JSON.stringify(result).includes("must-not-leak"), false);
 });
 
+test("recognizes only Vibe's own record that a run never started", () => {
+  const never = { outcome: "usage_error", session_id: null, usage: null, steps: null };
+  assert.equal(parseVibeExport(never, "session")?.didNotStart, true);
+  assert.equal(parseVibeExport({ ...never, outcome: "config_error" }, "session")?.didNotStart, true);
+  for (const started of [
+    { ...never, outcome: "infrastructure_failure" },
+    { ...never, session_id: "123e4567-e89b-42d3-a456-426614174000" },
+    { ...never, usage: { input_tokens: 0, output_tokens: 0 } },
+    { ...never, steps: 1 },
+    { outcome: "usage_error" },
+  ]) {
+    assert.equal(parseVibeExport(started, "session")?.didNotStart, false, JSON.stringify(started));
+  }
+});
+
 test("handles camelCase usage and rejects malformed exports", () => {
   const result = parseVibeExport({ usage: { inputTokens: 5, outputTokens: 7 }, cost: { usd: 0.5 } }, "session");
   assert.deepEqual(result?.usage, { inputTokens: 5, outputTokens: 7, cachedInputTokens: 0 });
   assert.equal(result?.costUsd, 0.5);
   assert.equal(parseVibeExport([], "session"), null);
   assert.equal(parseVibeExport({ usage: { inputTokens: 5 } }, "session")?.usage, null);
-});
-
-test("detects only unknown-session failures", () => {
-  assert.equal(isVibeUnknownSessionError("Session 'abc' not found in /tmp"), true);
-  assert.equal(isVibeUnknownSessionError("No previous sessions found for cwd"), true);
-  assert.equal(isVibeUnknownSessionError("Model API failed"), false);
 });

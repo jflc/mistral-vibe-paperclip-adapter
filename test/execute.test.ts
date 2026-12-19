@@ -5,7 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
-import { execute } from "../src/server/execute.js";
+import { execute, type ResumeEvidenceSummary } from "../src/server/execute.js";
+import { createSessionParams } from "../src/server/session.js";
 import { testEnvironment } from "../src/server/test.js";
 import { type } from "../src/metadata.js";
 
@@ -107,6 +108,23 @@ function argValue(capture: Capture | undefined, flag: string): string | undefine
   return index >= 0 ? capture.args[index + 1] : undefined;
 }
 
+const STALE_SESSION_ID = "123e4567-e89b-42d3-a456-426614174000";
+
+function staleSession(harness: Harness) {
+  return { ...createSessionParams(STALE_SESSION_ID, harness.cwd, harness.vibeHome) };
+}
+
+function resumeEvidenceOf(result: Awaited<ReturnType<typeof execute>>): ResumeEvidenceSummary {
+  return (result.resultJson?.resumeEvidence ?? {}) as ResumeEvidenceSummary;
+}
+
+/** The stored session survives and the run is not repeated. */
+async function assertRetained(harness: Harness, result: Awaited<ReturnType<typeof execute>>) {
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, STALE_SESSION_ID);
+  assert.equal((await captures(harness)).length, 1);
+}
+
 test("executes a fresh run with bounded arguments, usage, redaction, and cleanup", async (t) => {
   const harness = await makeHarness(t, {
     model: "fake-model",
@@ -127,6 +145,7 @@ test("executes a fresh run with bounded arguments, usage, redaction, and cleanup
   assert.equal(result.costUsd, 0.25);
   assert.equal(result.model, "fake-model");
   assert.equal(result.resultJson?.exportRead, true);
+  assert.equal(result.resultJson?.resumeEvidence, undefined);
   assert.equal(JSON.stringify(result).includes("do-not-return"), false);
   assert.equal(JSON.stringify(meta).includes("test-key"), false);
   assert.equal(JSON.stringify(meta).includes("paperclip-test-token"), false);
@@ -180,12 +199,7 @@ test("resumes only in the same cwd and Vibe home", async (t) => {
 
 test("retries a missing resumed session with a fresh managed UUID", async (t) => {
   const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1" });
-  const stale = {
-    version: 1,
-    sessionId: "123e4567-e89b-42d3-a456-426614174000",
-    cwd: harness.cwd,
-    vibeHome: harness.vibeHome,
-  };
+  const stale = staleSession(harness);
   const result = await execute(makeContext(harness, stale).ctx);
   assert.equal(result.errorMessage, null);
   assert.equal(result.clearSession, true);
@@ -198,6 +212,138 @@ test("retries a missing resumed session with a fresh managed UUID", async (t) =>
   assert.ok(retryAttempt);
   assert.equal(argValue(firstAttempt, "--resume"), stale.sessionId);
   assert.equal(retryAttempt.args.includes("--session-id"), true);
+  const resumeEvidence = resumeEvidenceOf(result);
+  assert.equal(resumeEvidence.disposition, "retried");
+  assert.equal(resumeEvidence.reason, "retried");
+  assert.equal(resumeEvidence.matchedDiagnostic, "session_not_found");
+  assert.equal(resumeEvidence.droppedSessionId, stale.sessionId);
+});
+
+test("retains the session when a failed resume leaves an unreadable export", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_BAD_EXPORT: "1" });
+  const stale = staleSession(harness);
+  const result = await execute(makeContext(harness, stale).ctx);
+  await assertRetained(harness, result);
+  assert.equal(resumeEvidenceOf(result).reason, "export_present");
+});
+
+test("retries a missing session when Vibe leaves no export", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_NO_EXPORT: "1" });
+  await execute(makeContext(harness, staleSession(harness)).ctx);
+  assert.equal((await captures(harness)).length, 2);
+});
+
+test("returns no session identifiers when a new session never started", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_CONFIG_ERROR: "1" });
+  const result = await execute(makeContext(harness).ctx);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, null);
+  assert.equal(result.sessionParams, undefined);
+  assert.equal(result.sessionDisplayId, null);
+});
+
+test("retains a resumed session when the run never started for another reason", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_CONFIG_ERROR: "1" });
+  const stale = staleSession(harness);
+  const result = await execute(makeContext(harness, stale).ctx);
+  await assertRetained(harness, result);
+});
+
+test("clears the dead session and keeps no new one when the retry never starts", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_CONFIG_ERROR: "1" });
+  const result = await execute(makeContext(harness, staleSession(harness)).ctx);
+  assert.equal((await captures(harness)).length, 2);
+  assert.equal(result.clearSession, true);
+  assert.equal(result.sessionId, null);
+  assert.equal(result.sessionParams, undefined);
+});
+
+test("keeps raw CLI diagnostics out of the result", async (t) => {
+  const harness = await makeHarness(t, {}, {
+    FAKE_STDERR_DIAGNOSTIC: `Session '${STALE_SESSION_ID}' not found (MISTRAL_API_KEY=example-credential)`,
+    FAKE_EXIT: "1",
+    FAKE_NO_EXPORT: "1",
+  });
+  const result = await execute(makeContext(harness, staleSession(harness)).ctx);
+  assert.equal(JSON.stringify(result).includes("example-credential"), false);
+});
+
+test("does not retry when a tool result mentions an unknown session", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_TOOL_UNKNOWN_SESSION: "1", FAKE_EXIT: "3" });
+  const stale = staleSession(harness);
+  const result = await execute(makeContext(harness, stale).ctx);
+  assert.equal(result.exitCode, 3);
+  await assertRetained(harness, result);
+  const resumeEvidence = resumeEvidenceOf(result);
+  assert.equal(resumeEvidence.disposition, "retained");
+  assert.equal(resumeEvidence.reason, "stdout_observed");
+});
+
+test("retains a valid session when bootstrap fails with an authentication error", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_AUTH_ERROR: "1" });
+  const stale = staleSession(harness);
+  const result = await execute(makeContext(harness, stale).ctx);
+  assert.equal(result.exitCode, 1);
+  await assertRetained(harness, result);
+  const resumeEvidence = resumeEvidenceOf(result);
+  assert.equal(resumeEvidence.disposition, "retained");
+  assert.equal(resumeEvidence.reason, "no_diagnostic");
+});
+
+test("retains a valid session when the diagnostic names a different session", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "other_id" });
+  const stale = staleSession(harness);
+  const result = await execute(makeContext(harness, stale).ctx);
+  assert.equal(result.exitCode, 1);
+  await assertRetained(harness, result);
+  const resumeEvidence = resumeEvidenceOf(result);
+  assert.equal(resumeEvidence.disposition, "retained");
+  assert.equal(resumeEvidence.reason, "id_mismatch");
+});
+
+test("does not retry when the missing-session wording lacks the requested session id", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "no_id" });
+  const stale = staleSession(harness);
+  const result = await execute(makeContext(harness, stale).ctx);
+  assert.equal(result.exitCode, 1);
+  await assertRetained(harness, result);
+});
+
+test("does not retry when model output preceded the failure beyond the capture cap", async (t) => {
+  const harness = await makeHarness(t, {}, {
+    FAKE_FLOOD_STDOUT: "5000000",
+    FAKE_STDERR_DIAGNOSTIC: `Session '${STALE_SESSION_ID}' not found`,
+    FAKE_NO_EXPORT: "1",
+    FAKE_EXIT: "3",
+  });
+  const stale = staleSession(harness);
+  const result = await execute(makeContext(harness, stale).ctx);
+  assert.equal(result.exitCode, 3);
+  await assertRetained(harness, result);
+  const resumeEvidence = resumeEvidenceOf(result);
+  assert.equal(resumeEvidence.disposition, "retained");
+  assert.equal(resumeEvidence.reason, "stdout_observed");
+  assert.equal(resumeEvidence.captureTruncated, true);
+});
+
+test("clears a positively-missing session without retrying when the attempt timed out", async (t) => {
+  const harness = await makeHarness(t, { timeoutSec: 2, graceSec: 1 }, {
+    FAKE_STDERR_DIAGNOSTIC: `Session '${STALE_SESSION_ID}' not found`,
+    FAKE_SLEEP_MS: "10000",
+  });
+  const stale = staleSession(harness);
+  const result = await execute(makeContext(harness, stale).ctx);
+  assert.equal(result.timedOut, true);
+  assert.equal(result.clearSession, true);
+  assert.equal(result.sessionId, null);
+  assert.equal(result.sessionParams, undefined);
+  assert.equal(result.sessionDisplayId, null);
+  assert.equal((await captures(harness)).length, 1);
+  const resumeEvidence = resumeEvidenceOf(result);
+  assert.equal(resumeEvidence.disposition, "cleared");
+  assert.equal(resumeEvidence.reason, "cleared_timeout_or_signal");
+  assert.equal(resumeEvidence.droppedSessionId, stale.sessionId);
 });
 
 test("reports old CLIs and missing exports without running unknown flags", async (t) => {

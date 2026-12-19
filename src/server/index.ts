@@ -6,7 +6,7 @@ import { listSkills, syncSkills } from "./skills.js";
 import { testEnvironment } from "./test.js";
 
 export { execute } from "./execute.js";
-export { isVibeUnknownSessionError, parseVibeExport, parseVibeStreamingOutput } from "./parse.js";
+export { parseVibeExport, parseVibeStreamingOutput } from "./parse.js";
 export { sessionCodec } from "./session.js";
 export { listSkills, syncSkills } from "./skills.js";
 export { testEnvironment } from "./test.js";

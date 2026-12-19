@@ -18,6 +18,8 @@ export interface VibeExportMetadata {
   stopReason: string | null;
   outcome: string | null;
   warnings: string[];
+  /** Vibe's own record that the run ended before it opened a session. */
+  didNotStart: boolean;
 }
 
 function asRecord(value: unknown): UnknownRecord | null {
@@ -90,6 +92,18 @@ function firstString(root: UnknownRecord, paths: readonly (readonly string[])[])
   return null;
 }
 
+/**
+ * A run Vibe could not start as asked (a missing session, a missing key)
+ * still writes export.json, with `session_id`, `usage` and `steps` all null.
+ * The keys must be present: an export that merely omits them proves nothing.
+ */
+function didNotStart(root: UnknownRecord): boolean {
+  return (root.outcome === "usage_error" || root.outcome === "config_error")
+    && root.session_id === null
+    && root.usage === null
+    && root.steps === null;
+}
+
 function readUsage(root: UnknownRecord): UsageSummary | null {
   const inputPaths = [
     ["usage", "inputTokens"], ["usage", "input_tokens"], ["usage", "prompt_tokens"],
@@ -135,9 +149,6 @@ export function parseVibeExport(raw: unknown, fallbackSessionId: string): VibeEx
     stopReason: firstString(root, [["stop_reason"], ["stopReason"], ["outcome", "stop_reason"], ["run", "stop_reason"]]),
     outcome: firstString(root, [["outcome"], ["outcome", "status"], ["status"], ["run", "outcome"]]),
     warnings,
+    didNotStart: didNotStart(root),
   };
-}
-
-export function isVibeUnknownSessionError(output: string): boolean {
-  return /(session['"` ]+[^\n]{0,160}not found|no previous sessions found|failed to load session|unknown session|session not found)/i.test(output);
 }
