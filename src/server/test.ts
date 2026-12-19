@@ -1,0 +1,91 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { ensureAbsoluteDirectory, ensureCommandResolvable } from "@paperclipai/adapter-utils/server-utils";
+import { type } from "../metadata.js";
+import { readConfig } from "./config.js";
+import { buildEnvironment, probeVibe, requiredVibeFlags } from "./runtime.js";
+
+function result(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult {
+  const status = checks.some((check) => check.level === "error")
+    ? "fail"
+    : checks.some((check) => check.level === "warn") ? "warn" : "pass";
+  return { adapterType: type, status, checks, testedAt: new Date().toISOString() };
+}
+
+async function pathExists(value: string): Promise<boolean> {
+  return fs.stat(value).then(() => true).catch(() => false);
+}
+
+export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promise<AdapterEnvironmentTestResult> {
+  const checks: AdapterEnvironmentCheck[] = [];
+  if (ctx.executionTarget && ctx.executionTarget.kind !== "local") {
+    checks.push({ code: "local_target", level: "error", message: "This adapter only runs Vibe on the Paperclip host." });
+    return result(checks);
+  }
+  let config: ReturnType<typeof readConfig>;
+  try {
+    config = readConfig(ctx.config);
+    checks.push({ code: "config", level: "info", message: "Adapter configuration is valid." });
+  } catch (error) {
+    checks.push({ code: "config", level: "error", message: error instanceof Error ? error.message : String(error) });
+    return result(checks);
+  }
+  try {
+    await ensureAbsoluteDirectory(config.cwd);
+    checks.push({ code: "cwd", level: "info", message: `Working directory is available: ${config.cwd}` });
+  } catch (error) {
+    checks.push({ code: "cwd", level: "error", message: error instanceof Error ? error.message : String(error) });
+    return result(checks);
+  }
+  const probeContext = {
+    runId: "environment-test",
+    agent: { id: "environment-test", companyId: ctx.companyId, name: "Environment Test", adapterType: type, adapterConfig: ctx.config },
+    runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+    config: ctx.config,
+    context: {},
+    onLog: async () => {},
+  } as AdapterExecutionContext;
+  const env = buildEnvironment(probeContext, config);
+  try {
+    await ensureCommandResolvable(config.command, config.cwd, env);
+    checks.push({ code: "command", level: "info", message: `Vibe executable is resolvable: ${config.command}` });
+  } catch (error) {
+    checks.push({ code: "command", level: "error", message: error instanceof Error ? error.message : String(error), hint: "Install Mistral Vibe or set command to its executable path." });
+    return result(checks);
+  }
+  const version = await probeVibe(config.command, ["--version"], config.cwd, env, "environment-test-version");
+  if (version.exitCode === 0) {
+    checks.push({ code: "version", level: "info", message: version.stdout.trim().split(/\r?\n/)[0]?.slice(0, 200) || "Vibe version probe passed." });
+  } else {
+    checks.push({ code: "version", level: "error", message: `Vibe --version failed with exit code ${version.exitCode}.`, detail: version.stderr.trim().slice(0, 1000) });
+  }
+  const help = await probeVibe(config.command, ["--help"], config.cwd, env, "environment-test-help");
+  const missing = help.exitCode === 0 ? requiredVibeFlags(config).filter((flag) => !help.stdout.includes(flag)) : requiredVibeFlags(config);
+  if (help.exitCode === 0 && missing.length === 0) {
+    checks.push({ code: "capabilities", level: "info", message: "Vibe supports the flags required by this adapter." });
+  } else {
+    checks.push({
+      code: "capabilities",
+      level: "error",
+      message: help.exitCode === 0 ? `Vibe is missing required flags: ${missing.join(", ")}` : `Vibe --help failed with exit code ${help.exitCode}.`,
+      detail: help.stderr.trim().slice(0, 1000) || null,
+      hint: "Upgrade Mistral Vibe to a release with managed session IDs, output directories, and approval-policy flags.",
+    });
+  }
+  const hasEnvironmentKey = Boolean(env.MISTRAL_API_KEY);
+  const hasDotEnv = await pathExists(path.join(config.vibeHome, ".env"));
+  const hasConfig = await pathExists(path.join(config.vibeHome, "config.toml"));
+  if (hasEnvironmentKey || hasDotEnv || hasConfig) {
+    checks.push({ code: "auth", level: "info", message: "Vibe authentication configuration is present; Vibe will validate it when a run starts." });
+  } else {
+    checks.push({ code: "auth", level: "warn", message: "No MISTRAL_API_KEY, vibeHome/.env, or vibeHome/config.toml was found.", hint: "Authenticate with Vibe, configure another supported provider, or set MISTRAL_API_KEY through Paperclip secrets." });
+  }
+  if (config.approvalPolicy === "auto-approve") {
+    checks.push({ code: "approval", level: "warn", message: "auto-approve allows every Vibe tool call without confirmation.", hint: "Use accept-edits or ask unless this workspace is fully isolated." });
+  }
+  if (!config.trustWorkspace) {
+    checks.push({ code: "trust", level: "warn", message: "trustWorkspace is disabled; Vibe may refuse project configuration and skills in a headless run." });
+  }
+  return result(checks);
+}
