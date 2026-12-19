@@ -70,14 +70,11 @@ function failBeforeStart(outcome, message) {
   process.exit(1);
 }
 
-if (has("--resume") && (process.env.FAKE_UNKNOWN_SESSION === "1" || process.env.FAKE_UNKNOWN_SESSION_NO_ID === "1" || process.env.FAKE_UNKNOWN_SESSION_OTHER_ID === "1")) {
-  if (process.env.FAKE_UNKNOWN_SESSION_NO_ID === "1") {
-    failBeforeStart("usage_error", "Failed to load session");
-  } else if (process.env.FAKE_UNKNOWN_SESSION_OTHER_ID === "1") {
-    failBeforeStart("usage_error", "Session not found: 999e4567-e89b-42d3-a456-426614174000");
-  } else {
-    failBeforeStart("usage_error", `Session not found: ${value("--resume").toLowerCase()}`);
-  }
+// "1" names the requested session, "other_id" another one, "no_id" none.
+const unknownSession = process.env.FAKE_UNKNOWN_SESSION;
+if (has("--resume") && unknownSession) {
+  const id = unknownSession === "other_id" ? "999e4567-e89b-42d3-a456-426614174000" : value("--resume").toLowerCase();
+  failBeforeStart("usage_error", unknownSession === "no_id" ? "Failed to load session" : `Session not found: ${id}`);
 }
 
 if (process.env.FAKE_CONFIG_ERROR === "1") {

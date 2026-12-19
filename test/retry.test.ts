@@ -5,7 +5,6 @@ import {
   describeResumeDisposition,
   shouldClearStoredSession,
   shouldRetryMissingSession,
-  VERIFIED_ID_LESS_DIAGNOSTICS,
   type VibeResumeEvidence,
 } from "../src/server/retry.js";
 
@@ -20,7 +19,7 @@ function evidence(overrides: Partial<VibeResumeEvidence> = {}): VibeResumeEviden
     exportShowsWork: false,
     stdoutCharsObserved: 0,
     unverifiable: false,
-    matchedDiagnostic: `Session '${SESSION_ID}' not found`,
+    matchedDiagnostic: "session_not_found",
     patternMatched: true,
     ...overrides,
   };
@@ -94,16 +93,6 @@ test("never matches diagnostics arriving on stdout, even when ID-tied", () => {
   assert.equal(tap.stdoutCharsObserved, `Session '${SESSION_ID}' not found\n`.length);
 });
 
-test("accepts transcript-verified ID-less phrases only when provided", () => {
-  assert.deepEqual(VERIFIED_ID_LESS_DIAGNOSTICS, []);
-  const strict = createAttemptOutputTap(SESSION_ID);
-  strict.observe("stderr", "Failed to load session\n");
-  assert.equal(strict.matchedDiagnostic, null);
-  const allowlisted = createAttemptOutputTap(SESSION_ID, ["failed to load session"]);
-  allowlisted.observe("stderr", "Failed to load session\n");
-  assert.equal(allowlisted.matchedDiagnostic, "session_not_found");
-});
-
 test("fails closed when a chunk boundary corrupts a multi-byte character", () => {
   const tap = createAttemptOutputTap(SESSION_ID);
   // String(chunk) decoding of a split multi-byte character yields a
@@ -119,17 +108,6 @@ test("flags unverifiable on carry overflow and keeps counting characters", () =>
   assert.equal(tap.unverifiable, true);
   tap.observe("stdout", "abc");
   assert.equal(tap.stdoutCharsObserved, 3);
-});
-
-test("flags unverifiable when a single stdout line exceeds the carry limit", () => {
-  const tap = createAttemptOutputTap(SESSION_ID);
-  tap.observe("stdout", "x".repeat(70 * 1024));
-  assert.equal(tap.unverifiable, true);
-  assert.equal(tap.stdoutCharsObserved, 70 * 1024);
-  // A newline resets the partial-line count.
-  const reset = createAttemptOutputTap(SESSION_ID);
-  reset.observe("stdout", `${"x".repeat(70 * 1024)}\n`);
-  assert.equal(reset.unverifiable, false);
 });
 
 test("never throws on hostile inputs and flags unverifiable", () => {
@@ -162,17 +140,6 @@ test("clears a verified missing session without retrying on timeout or signal", 
   assert.equal(shouldClearStoredSession(evidence({ matchedDiagnostic: null })), false);
   assert.equal(shouldClearStoredSession(evidence({ stdoutCharsObserved: 1 })), false);
   assert.equal(shouldClearStoredSession(evidence({ unverifiable: true })), false);
-});
-
-test("never retries or clears on unrelated bootstrap failures", () => {
-  // Auth error: no pattern match at all.
-  const authError = evidence({ matchedDiagnostic: null, patternMatched: false });
-  assert.equal(shouldRetryMissingSession(authError), false);
-  assert.equal(shouldClearStoredSession(authError), false);
-  // Diagnostic about a different session: pattern matched, ID containment failed.
-  const otherSession = evidence({ matchedDiagnostic: null, patternMatched: true });
-  assert.equal(shouldRetryMissingSession(otherSession), false);
-  assert.equal(shouldClearStoredSession(otherSession), false);
 });
 
 test("describes the disposition and reason for each outcome class", () => {

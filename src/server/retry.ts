@@ -9,14 +9,6 @@ const MISSING_SESSION_PATTERNS = [
   /^(?:error: )?session '([0-9a-f-]{36})' not found$/i,
 ];
 
-/**
- * ID-less diagnostic phrases verified against a recorded real-CLI transcript.
- * Initially empty: a phrase may only be added by a follow-up PR that cites the
- * transcript, because an unverified ID-less phrase weakens the "for the
- * requested session" evidence required before retrying or clearing a session.
- */
-export const VERIFIED_ID_LESS_DIAGNOSTICS: readonly string[] = [];
-
 const MAX_CARRY_CHARS = 64 * 1024;
 // Recorded instead of the matched line, which is raw CLI output.
 const MISSING_SESSION_DIAGNOSTIC = "session_not_found";
@@ -29,17 +21,16 @@ export interface VibeResumeEvidence {
   exportShowsWork: boolean;
   stdoutCharsObserved: number;
   unverifiable: boolean;
-  matchedDiagnostic: string | null;
+  matchedDiagnostic: typeof MISSING_SESSION_DIAGNOSTIC | null;
   patternMatched: boolean;
 }
 
-export interface AttemptOutputTap {
+export interface AttemptOutputTap extends Readonly<Pick<
+  VibeResumeEvidence,
+  "stdoutCharsObserved" | "unverifiable" | "matchedDiagnostic" | "patternMatched"
+>> {
   observe(stream: "stdout" | "stderr", chunk: string): void;
   finish(): void;
-  readonly stdoutCharsObserved: number;
-  readonly unverifiable: boolean;
-  readonly matchedDiagnostic: string | null;
-  readonly patternMatched: boolean;
 }
 
 /**
@@ -57,33 +48,22 @@ export interface AttemptOutputTap {
  * observe() never throws: any internal failure or hostile input sets
  * `unverifiable`, which fail-closes both predicates.
  */
-export function createAttemptOutputTap(
-  requestedSessionId: string,
-  idLessPhrases: readonly string[] = VERIFIED_ID_LESS_DIAGNOSTICS,
-): AttemptOutputTap {
+export function createAttemptOutputTap(requestedSessionId: string): AttemptOutputTap {
   let stdoutCharsObserved = 0;
   let unverifiable = false;
-  let matchedDiagnostic: string | null = null;
+  let matchedDiagnostic: VibeResumeEvidence["matchedDiagnostic"] = null;
   let patternMatched = false;
   let stderrCarry = "";
-  // Trailing partial-line length on stdout, mirroring a carry buffer: a
-  // single stdout line beyond MAX_CARRY_CHARS marks the tap unverifiable.
-  let stdoutLineChars = 0;
-  // Phrase containment is case-insensitive, consistent with the pattern.
-  const normalizedPhrases = idLessPhrases.map((phrase) => phrase.toLowerCase());
-
   const requestedId = requestedSessionId.toLowerCase();
 
   const checkDiagnostic = (rawLine: string): void => {
     const line = rawLine.trim();
     if (!UNKNOWN_SESSION_PATTERN.test(line)) return;
     patternMatched = true;
-    if (matchedDiagnostic !== null) return;
-    const normalizedLine = line.toLowerCase();
     const namesRequestedSession = MISSING_SESSION_PATTERNS.some(
       (pattern) => pattern.exec(line)?.[1]?.toLowerCase() === requestedId,
     );
-    if (namesRequestedSession || normalizedPhrases.some((phrase) => normalizedLine.includes(phrase))) {
+    if (namesRequestedSession) {
       matchedDiagnostic = MISSING_SESSION_DIAGNOSTIC;
     }
   };
@@ -107,12 +87,6 @@ export function createAttemptOutputTap(
         }
         if (stream === "stdout") {
           stdoutCharsObserved += chunk.length;
-          const lastNewline = chunk.lastIndexOf("\n");
-          stdoutLineChars = lastNewline >= 0 ? chunk.length - lastNewline - 1 : stdoutLineChars + chunk.length;
-          if (stdoutLineChars > MAX_CARRY_CHARS) {
-            unverifiable = true;
-            stdoutLineChars = 0;
-          }
         } else {
           assembleStderr(chunk);
         }
@@ -145,8 +119,8 @@ export function createAttemptOutputTap(
 
 /**
  * Positive evidence that the requested session is missing and no work was
- * done: an ID-tied (or transcript-verified ID-less) missing-session diagnostic
- * on the CLI's own stderr channel, zero stdout bytes for the whole attempt,
+ * done: a missing-session diagnostic naming the requested id on the CLI's own
+ * stderr channel, zero stdout bytes for the whole attempt,
  * no export that could reflect work, and a trustworthy tap. Both destructive
  * actions (retry, clear) require this evidence; exit semantics differ per
  * action below.

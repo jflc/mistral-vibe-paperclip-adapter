@@ -5,7 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
-import { execute } from "../src/server/execute.js";
+import { execute, type ResumeEvidenceSummary } from "../src/server/execute.js";
+import { createSessionParams } from "../src/server/session.js";
 import { testEnvironment } from "../src/server/test.js";
 import { type } from "../src/metadata.js";
 
@@ -110,24 +111,18 @@ function argValue(capture: Capture | undefined, flag: string): string | undefine
 const STALE_SESSION_ID = "123e4567-e89b-42d3-a456-426614174000";
 
 function staleSession(harness: Harness) {
-  return {
-    version: 1,
-    sessionId: STALE_SESSION_ID,
-    cwd: harness.cwd,
-    vibeHome: harness.vibeHome,
-  };
+  return { ...createSessionParams(STALE_SESSION_ID, harness.cwd, harness.vibeHome) };
 }
 
-interface ResumeEvidenceView {
-  disposition: string;
-  reason: string;
-  matchedDiagnostic: string | null;
-  captureTruncated: boolean;
-  droppedSessionId: string | null;
+function resumeEvidenceOf(result: Awaited<ReturnType<typeof execute>>): ResumeEvidenceSummary {
+  return (result.resultJson?.resumeEvidence ?? {}) as ResumeEvidenceSummary;
 }
 
-function resumeEvidenceOf(result: Awaited<ReturnType<typeof execute>>): ResumeEvidenceView {
-  return (result.resultJson?.resumeEvidence ?? {}) as ResumeEvidenceView;
+/** The stored session survives and the run is not repeated. */
+async function assertRetained(harness: Harness, result: Awaited<ReturnType<typeof execute>>) {
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, STALE_SESSION_ID);
+  assert.equal((await captures(harness)).length, 1);
 }
 
 test("executes a fresh run with bounded arguments, usage, redaction, and cleanup", async (t) => {
@@ -228,9 +223,7 @@ test("retains the session when a failed resume leaves an unreadable export", asy
   const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_BAD_EXPORT: "1" });
   const stale = staleSession(harness);
   const result = await execute(makeContext(harness, stale).ctx);
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, stale.sessionId);
-  assert.equal((await captures(harness)).length, 1);
+  await assertRetained(harness, result);
   assert.equal(resumeEvidenceOf(result).reason, "export_present");
 });
 
@@ -254,9 +247,7 @@ test("retains a resumed session when the run never started for another reason", 
   const harness = await makeHarness(t, {}, { FAKE_CONFIG_ERROR: "1" });
   const stale = staleSession(harness);
   const result = await execute(makeContext(harness, stale).ctx);
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, stale.sessionId);
-  assert.equal((await captures(harness)).length, 1);
+  await assertRetained(harness, result);
 });
 
 test("clears the dead session and keeps no new one when the retry never starts", async (t) => {
@@ -283,9 +274,7 @@ test("does not retry when a tool result mentions an unknown session", async (t) 
   const stale = staleSession(harness);
   const result = await execute(makeContext(harness, stale).ctx);
   assert.equal(result.exitCode, 3);
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, stale.sessionId);
-  assert.equal((await captures(harness)).length, 1);
+  await assertRetained(harness, result);
   const resumeEvidence = resumeEvidenceOf(result);
   assert.equal(resumeEvidence.disposition, "retained");
   assert.equal(resumeEvidence.reason, "stdout_observed");
@@ -296,35 +285,29 @@ test("retains a valid session when bootstrap fails with an authentication error"
   const stale = staleSession(harness);
   const result = await execute(makeContext(harness, stale).ctx);
   assert.equal(result.exitCode, 1);
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, stale.sessionId);
-  assert.equal((await captures(harness)).length, 1);
+  await assertRetained(harness, result);
   const resumeEvidence = resumeEvidenceOf(result);
   assert.equal(resumeEvidence.disposition, "retained");
   assert.equal(resumeEvidence.reason, "no_diagnostic");
 });
 
 test("retains a valid session when the diagnostic names a different session", async (t) => {
-  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION_OTHER_ID: "1" });
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "other_id" });
   const stale = staleSession(harness);
   const result = await execute(makeContext(harness, stale).ctx);
   assert.equal(result.exitCode, 1);
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, stale.sessionId);
-  assert.equal((await captures(harness)).length, 1);
+  await assertRetained(harness, result);
   const resumeEvidence = resumeEvidenceOf(result);
   assert.equal(resumeEvidence.disposition, "retained");
   assert.equal(resumeEvidence.reason, "id_mismatch");
 });
 
 test("does not retry when the missing-session wording lacks the requested session id", async (t) => {
-  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION_NO_ID: "1" });
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "no_id" });
   const stale = staleSession(harness);
   const result = await execute(makeContext(harness, stale).ctx);
   assert.equal(result.exitCode, 1);
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, stale.sessionId);
-  assert.equal((await captures(harness)).length, 1);
+  await assertRetained(harness, result);
 });
 
 test("does not retry when model output preceded the failure beyond the capture cap", async (t) => {
@@ -337,9 +320,7 @@ test("does not retry when model output preceded the failure beyond the capture c
   const stale = staleSession(harness);
   const result = await execute(makeContext(harness, stale).ctx);
   assert.equal(result.exitCode, 3);
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, stale.sessionId);
-  assert.equal((await captures(harness)).length, 1);
+  await assertRetained(harness, result);
   const resumeEvidence = resumeEvidenceOf(result);
   assert.equal(resumeEvidence.disposition, "retained");
   assert.equal(resumeEvidence.reason, "stdout_observed");
