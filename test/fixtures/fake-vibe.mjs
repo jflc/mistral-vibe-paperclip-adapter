@@ -9,6 +9,11 @@ const value = (flag) => {
   return index >= 0 ? args[index + 1] : undefined;
 };
 
+const invocationPath = process.env.FAKE_INVOCATION_PATH;
+if (invocationPath) {
+  fs.appendFileSync(invocationPath, `${JSON.stringify({ args })}\n`);
+}
+
 if (has("--version")) {
   console.log(process.env.FAKE_OLD === "1" ? "vibe 2.9.4" : "vibe 3.2.7");
   process.exit(0);
