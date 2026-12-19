@@ -10,6 +10,15 @@ const value = (flag) => {
   return index >= 0 ? args[index + 1] : undefined;
 };
 
+// FAKE_IGNORE_SIGTERM=1 installs a no-op SIGTERM handler before anything else.
+// Handler installation alone disables the default terminate action, so the
+// process survives SIGTERM even while blocked in Atomics.wait below (the
+// handler body never runs there) and dies only on SIGKILL — this exercises
+// the adapter's grace-period escalation. Default off.
+if (process.env.FAKE_IGNORE_SIGTERM === "1") {
+  process.on("SIGTERM", () => {});
+}
+
 const invocationPath = process.env.FAKE_INVOCATION_PATH;
 if (invocationPath) {
   fs.appendFileSync(invocationPath, `${JSON.stringify({ args })}\n`);
@@ -21,6 +30,13 @@ if (has("--version")) {
 }
 
 if (has("--help")) {
+  // FAKE_HELP_SLEEP_MS blocks the probe so tests can cancel during it. No
+  // signal handler is installed on this path unless FAKE_IGNORE_SIGTERM is
+  // set, so the default SIGTERM action kills the sleep.
+  const helpSleepMs = Number(process.env.FAKE_HELP_SLEEP_MS);
+  if (Number.isFinite(helpSleepMs) && helpSleepMs > 0) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, helpSleepMs);
+  }
   if (process.env.FAKE_OLD === "1") {
     console.log("usage: vibe --prompt --output --resume --max-turns");
   } else {
