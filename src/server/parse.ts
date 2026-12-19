@@ -137,7 +137,3 @@ export function parseVibeExport(raw: unknown, fallbackSessionId: string): VibeEx
     warnings,
   };
 }
-
-export function isVibeUnknownSessionError(output: string): boolean {
-  return /(session['"` ]+[^\n]{0,160}not found|no previous sessions found|failed to load session|unknown session|session not found)/i.test(output);
-}

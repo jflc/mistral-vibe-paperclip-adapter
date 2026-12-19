@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -46,9 +47,31 @@ if (capturePath) {
   })}\n`);
 }
 
-if (process.env.FAKE_UNKNOWN_SESSION === "1" && has("--resume")) {
-  console.error(`Session '${value("--resume")}' not found`);
+if (has("--resume") && (process.env.FAKE_UNKNOWN_SESSION === "1" || process.env.FAKE_UNKNOWN_SESSION_NO_ID === "1" || process.env.FAKE_UNKNOWN_SESSION_OTHER_ID === "1")) {
+  if (process.env.FAKE_UNKNOWN_SESSION_NO_ID === "1") {
+    console.error("Failed to load session");
+  } else if (process.env.FAKE_UNKNOWN_SESSION_OTHER_ID === "1") {
+    console.error("Session '999e4567-e89b-42d3-a456-426614174000' not found");
+  } else {
+    console.error(`Session '${value("--resume")}' not found`);
+  }
   process.exit(1);
+}
+
+if (process.env.FAKE_AUTH_ERROR === "1") {
+  console.error("Authentication failed: MISTRAL_API_KEY expired");
+  process.exit(1);
+}
+
+if (process.env.FAKE_STDERR_DIAGNOSTIC) {
+  // Synchronous write: the process may be killed while blocked in the sleep
+  // below, and an async pipe write would be lost before delivery.
+  fs.writeSync(2, `${process.env.FAKE_STDERR_DIAGNOSTIC}\n`);
+}
+
+const sleepMs = Number(process.env.FAKE_SLEEP_MS);
+if (Number.isFinite(sleepMs) && sleepMs > 0) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sleepMs);
 }
 
 const outputDir = value("--output-dir");
@@ -57,25 +80,45 @@ const messages = [
   { role: "system", content: "system prompt" },
   { role: "user", content: prompt },
   { role: "assistant", message_id: "message-1", content: "", tool_calls: [{ id: "call-1", function: { name: "read_file", arguments: "{\"path\":\"README.md\"}" } }] },
-  { role: "tool", tool_call_id: "call-1", name: "read_file", content: "fake contents" },
+  { role: "tool", tool_call_id: "call-1", name: "read_file", content: process.env.FAKE_TOOL_UNKNOWN_SESSION === "1" ? "Application error: unknown session" : "fake contents" },
   { role: "assistant", message_id: "message-2", content: "Done" },
 ];
 for (const message of messages) console.log(JSON.stringify(message));
 
-if (process.env.FAKE_NO_EXPORT !== "1") {
-  fs.mkdirSync(outputDir, { recursive: true });
-  fs.writeFileSync(path.join(outputDir, "export.json"), JSON.stringify({
-    vibe_version: process.env.FAKE_OLD === "1" ? "2.9.4" : "3.2.7",
-    session_id: sessionId,
-    token_usage: { input_tokens: 123, output_tokens: 45, cached_input_tokens: 6 },
-    cost_usd: 0.25,
-    model: "fake-model",
-    provider: "mistral",
-    stop_reason: "completed",
-    outcome: "completed",
-    warnings: [],
-    effective_config: { api_key: "do-not-return" },
-  }));
+const floodBytes = Number(process.env.FAKE_FLOOD_STDOUT);
+
+function writeExportAndExit() {
+  if (process.env.FAKE_NO_EXPORT !== "1") {
+    fs.mkdirSync(outputDir, { recursive: true });
+    fs.writeFileSync(path.join(outputDir, "export.json"), JSON.stringify({
+      vibe_version: process.env.FAKE_OLD === "1" ? "2.9.4" : "3.2.7",
+      session_id: sessionId,
+      token_usage: { input_tokens: 123, output_tokens: 45, cached_input_tokens: 6 },
+      cost_usd: 0.25,
+      model: "fake-model",
+      provider: "mistral",
+      stop_reason: "completed",
+      outcome: "completed",
+      warnings: [],
+      effective_config: { api_key: "do-not-return" },
+    }));
+  }
+
+  if (process.env.FAKE_EXIT) process.exit(Number(process.env.FAKE_EXIT));
 }
 
-if (process.env.FAKE_EXIT) process.exit(Number(process.env.FAKE_EXIT));
+if (Number.isFinite(floodBytes) && floodBytes > 0) {
+  // Async writes with backpressure: pipe fds are non-blocking, so synchronous
+  // writes fail with EAGAIN once the pipe buffer fills. Push the captured
+  // stdout past the 4 MiB tail cap in runChildProcess, then flush fully
+  // before exiting so no data is truncated.
+  const line = `${JSON.stringify({ role: "assistant", message_id: "flood", content: "x".repeat(1000) })}\n`;
+  let written = 0;
+  while (written < floodBytes) {
+    written += line.length;
+    if (!process.stdout.write(line)) await once(process.stdout, "drain");
+  }
+  process.stdout.write("", writeExportAndExit);
+} else {
+  writeExportAndExit();
+}

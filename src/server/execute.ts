@@ -14,7 +14,17 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
 import { readConfig, type VibeAdapterConfig } from "./config.js";
-import { isVibeUnknownSessionError, parseVibeExport, parseVibeStreamingOutput, type VibeExportMetadata } from "./parse.js";
+import { parseVibeExport, parseVibeStreamingOutput, type VibeExportMetadata } from "./parse.js";
+import {
+  createAttemptOutputTap,
+  describeResumeDisposition,
+  shouldClearStoredSession,
+  shouldRetryMissingSession,
+  type AttemptOutputTap,
+  type ResumeDisposition,
+  type ResumeDispositionReason,
+  type VibeResumeEvidence,
+} from "./retry.js";
 import { buildEnvironment, assertVibeSupport, buildVibeArgs } from "./runtime.js";
 import { canResumeSession, createSessionParams, parseSessionParams, type VibeSessionParams } from "./session.js";
 import { syncSkillsForRun } from "./skills.js";
@@ -25,6 +35,17 @@ interface AttemptResult {
   metadata: VibeExportMetadata | null;
   stream: ReturnType<typeof parseVibeStreamingOutput>;
   session: VibeSessionParams;
+  tap: AttemptOutputTap;
+}
+
+interface ResumeEvidenceSummary {
+  disposition: ResumeDisposition;
+  reason: ResumeDispositionReason;
+  stdoutCharsObserved: number;
+  unverifiable: boolean;
+  matchedDiagnostic: string | null;
+  captureTruncated: boolean;
+  droppedSessionId: string | null;
 }
 
 function promptForRun(ctx: AdapterExecutionContext, config: VibeAdapterConfig, resumedSession: boolean): string {
@@ -73,6 +94,7 @@ async function runAttempt(
   suffix: string,
 ): Promise<AttemptResult> {
   const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-vibe-"));
+  const tap = createAttemptOutputTap(sessionId);
   try {
     const args = buildVibeArgs(config, sessionId, outputDir, resume);
     await ctx.onMeta?.({
@@ -90,17 +112,21 @@ async function runAttempt(
       env,
       timeoutSec: config.timeoutSec,
       graceSec: config.graceSec,
-      onLog: ctx.onLog,
+      onLog: async (stream, chunk) => {
+        tap.observe(stream, chunk);
+        await ctx.onLog(stream, chunk);
+      },
       onSpawn: ctx.onSpawn,
       stdin: prompt,
     });
+    tap.finish();
     const [metadata, stream] = await Promise.all([
       readExport(outputDir, sessionId),
       Promise.resolve(parseVibeStreamingOutput(proc.stdout)),
     ]);
     const candidate = createSessionParams(metadata?.sessionId ?? sessionId, config.cwd, config.vibeHome);
     const session = parseSessionParams(candidate) ?? createSessionParams(sessionId, config.cwd, config.vibeHome);
-    return { proc, metadata, stream, session };
+    return { proc, metadata, stream, session, tap };
   } finally {
     await fs.rm(outputDir, { recursive: true, force: true });
   }
@@ -114,7 +140,14 @@ function errorFamily(attempt: AttemptResult): AdapterExecutionResult["errorFamil
   return null;
 }
 
-function toExecutionResult(attempt: AttemptResult, config: VibeAdapterConfig, clearSession = false): AdapterExecutionResult {
+interface ToExecutionResultOptions {
+  clearSession?: boolean;
+  dropSessionIdentifiers?: boolean;
+  resumeEvidence?: ResumeEvidenceSummary | null;
+}
+
+function toExecutionResult(attempt: AttemptResult, config: VibeAdapterConfig, options: ToExecutionResultOptions = {}): AdapterExecutionResult {
+  const { clearSession = false, dropSessionIdentifiers = false, resumeEvidence = null } = options;
   const { proc, metadata, stream, session } = attempt;
   const stopReason = metadata?.stopReason ?? null;
   const timedOut = proc.timedOut || /time.?limit|timed? ?out/i.test(stopReason ?? "");
@@ -131,9 +164,6 @@ function toExecutionResult(attempt: AttemptResult, config: VibeAdapterConfig, cl
     errorFamily: errorFamily(attempt),
     usage: metadata?.usage ?? undefined,
     usageBasis: metadata?.usage ? "per_run" : null,
-    sessionId: session.sessionId,
-    sessionParams: { ...session },
-    sessionDisplayId: session.sessionId,
     provider: metadata?.provider ?? null,
     model: metadata?.model ?? (config.model || null),
     costUsd: metadata?.costUsd ?? null,
@@ -144,11 +174,41 @@ function toExecutionResult(attempt: AttemptResult, config: VibeAdapterConfig, cl
       warnings: metadata?.warnings ?? [],
       exportRead: metadata !== null,
       invalidStreamingLines: stream.invalidLines.length,
+      ...(resumeEvidence ? { resumeEvidence } : {}),
     },
     summary: stream.summary ?? metadata?.outcome ?? null,
     clearSession,
   };
+  if (dropSessionIdentifiers) {
+    // The attempt failed before producing an export, so its session
+    // identifiers still point at the stale resumed session. Null the legacy
+    // views and omit sessionParams so a host re-save cannot persist the dead
+    // id; the stale id is preserved in resultJson.resumeEvidence.droppedSessionId.
+    result.sessionId = null;
+    result.sessionDisplayId = null;
+  } else {
+    result.sessionId = session.sessionId;
+    result.sessionParams = { ...session };
+    result.sessionDisplayId = session.sessionId;
+  }
   return result;
+}
+
+function summarizeResumeEvidence(
+  evidence: VibeResumeEvidence,
+  attempt: AttemptResult,
+  droppedSessionId: string | null,
+): ResumeEvidenceSummary {
+  const { disposition, reason } = describeResumeDisposition(evidence);
+  return {
+    disposition,
+    reason,
+    stdoutCharsObserved: evidence.stdoutCharsObserved,
+    unverifiable: evidence.unverifiable,
+    matchedDiagnostic: evidence.matchedDiagnostic,
+    captureTruncated: evidence.stdoutCharsObserved > attempt.proc.stdout.length,
+    droppedSessionId,
+  };
 }
 
 async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
@@ -164,12 +224,29 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
   const sessionId = resume ? previous.sessionId : randomUUID();
   const prompt = promptForRun(ctx, config, resume);
   const first = await runAttempt(ctx, config, env, prompt, sessionId, resume, "");
-  const output = `${first.proc.stdout}\n${first.proc.stderr}`;
-  if (resume && !first.proc.timedOut && first.proc.exitCode !== 0 && isVibeUnknownSessionError(output)) {
+  const evidence: VibeResumeEvidence = {
+    resume,
+    timedOut: first.proc.timedOut,
+    exitCode: first.proc.exitCode,
+    hasExportMetadata: first.metadata !== null,
+    stdoutCharsObserved: first.tap.stdoutCharsObserved,
+    unverifiable: first.tap.unverifiable,
+    matchedDiagnostic: first.tap.matchedDiagnostic,
+    patternMatched: first.tap.patternMatched,
+  };
+  if (shouldRetryMissingSession(evidence)) {
     const retry = await runAttempt(ctx, config, env, prompt, randomUUID(), false, "-retry");
-    return toExecutionResult(retry, config, true);
+    return toExecutionResult(retry, config, {
+      clearSession: true,
+      resumeEvidence: summarizeResumeEvidence(evidence, first, sessionId),
+    });
   }
-  return toExecutionResult(first, config);
+  const clear = shouldClearStoredSession(evidence);
+  return toExecutionResult(first, config, {
+    clearSession: clear,
+    dropSessionIdentifiers: clear,
+    resumeEvidence: resume ? summarizeResumeEvidence(evidence, first, clear ? sessionId : null) : null,
+  });
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {

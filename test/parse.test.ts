@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isVibeUnknownSessionError, parseVibeExport, parseVibeStreamingOutput } from "../src/server/parse.js";
+import { parseVibeExport, parseVibeStreamingOutput } from "../src/server/parse.js";
 
 test("parses streaming messages and selects the final assistant response", () => {
   const lines = [
@@ -44,10 +44,4 @@ test("handles camelCase usage and rejects malformed exports", () => {
   assert.equal(result?.costUsd, 0.5);
   assert.equal(parseVibeExport([], "session"), null);
   assert.equal(parseVibeExport({ usage: { inputTokens: 5 } }, "session")?.usage, null);
-});
-
-test("detects only unknown-session failures", () => {
-  assert.equal(isVibeUnknownSessionError("Session 'abc' not found in /tmp"), true);
-  assert.equal(isVibeUnknownSessionError("No previous sessions found for cwd"), true);
-  assert.equal(isVibeUnknownSessionError("Model API failed"), false);
 });
