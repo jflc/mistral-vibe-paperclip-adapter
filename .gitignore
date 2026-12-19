@@ -1,0 +1,21 @@
+# dev
+.vscode
+.idea
+.zed
+
+# deps
+node_modules/
+
+# env
+.env
+.env.production
+.dev.vars
+
+# misc
+.DS_Store
+
+# ai agents
+.agents
+.claude
+.codex
+.vibe
