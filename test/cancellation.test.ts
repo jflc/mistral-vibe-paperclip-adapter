@@ -166,3 +166,45 @@ test("an already-aborted signal terminates the registered process at creation", 
   cleanup(t, runId, () => cancellation.disarm());
   assert.deepEqual(fake.calls, ["SIGTERM"]);
 });
+
+test("does not report a forced stop when the process exited within the grace period", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controller = new AbortController();
+  const { ctx, runId } = makeCtx(controller.signal);
+  const cancellation = createRunCancellation(ctx, 1);
+  cleanup(t, runId, () => cancellation.disarm());
+  const fake = injectFakeProcess(runId);
+  controller.abort();
+  runningProcesses.delete(runId);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(fake.calls, ["SIGTERM"]);
+  assert.equal(cancellation.forced, false);
+});
+
+test("settle resolves true when nothing was spawned or the run was not cancelled", async (t) => {
+  const controller = new AbortController();
+  const { ctx, runId } = makeCtx(controller.signal);
+  const cancellation = createRunCancellation(ctx, 1);
+  cleanup(t, runId, () => cancellation.disarm());
+  assert.equal(await cancellation.settle(), true);
+  await cancellation.wrapOnSpawn()({ ...fakeMeta(), processGroupId: 4242 });
+  assert.equal(await cancellation.settle(), true);
+});
+
+test("settle gives up on a process group that survives SIGKILL", async (t) => {
+  const controller = new AbortController();
+  const { ctx, runId } = makeCtx(controller.signal);
+  const cancellation = createRunCancellation(ctx, 1);
+  cleanup(t, runId, () => cancellation.disarm());
+  const signals: Array<string | number> = [];
+  t.mock.method(process, "kill", (pid: number, signal: string | number) => {
+    assert.equal(pid, -4242);
+    if (signal !== 0) signals.push(signal);
+    return true;
+  });
+  await cancellation.wrapOnSpawn()({ ...fakeMeta(), processGroupId: 4242 });
+  controller.abort();
+  assert.equal(await cancellation.settle(), false);
+  assert.deepEqual([...new Set(signals)], ["SIGTERM", "SIGKILL"]);
+  assert.equal(cancellation.forced, true);
+});

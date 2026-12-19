@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -51,6 +52,17 @@ if (has("--help")) {
 }
 
 const prompt = fs.readFileSync(0, "utf8");
+
+// FAKE_STUBBORN_CHILD_PIDFILE spawns a tool-like subprocess in Vibe's process
+// group that ignores SIGTERM and holds none of Vibe's output streams. It writes
+// its pid only after the trap is installed, and Vibe waits for that.
+const stubbornPidFile = process.env.FAKE_STUBBORN_CHILD_PIDFILE;
+if (stubbornPidFile) {
+  spawn("/bin/sh", ["-c", `trap "" TERM; echo $$ > "$0"; exec sleep 60`, stubbornPidFile], { stdio: "ignore" }).unref();
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  while (!fs.existsSync(stubbornPidFile) || fs.statSync(stubbornPidFile).size === 0) Atomics.wait(pause, 0, 0, 10);
+}
+
 const capturePath = process.env.CAPTURE_PATH;
 if (capturePath) {
   fs.appendFileSync(capturePath, `${JSON.stringify({
@@ -125,7 +137,14 @@ for (const message of messages) console.log(JSON.stringify(message));
 
 const floodBytes = Number(process.env.FAKE_FLOOD_STDOUT);
 
-function writeExportAndExit() {
+// Non-blocking, so that output already written is flushed while lingering.
+async function linger(name) {
+  const ms = Number(process.env[name]);
+  if (Number.isFinite(ms) && ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function writeExportAndExit() {
+  await linger("FAKE_SLEEP_AFTER_OUTPUT_MS");
   if (process.env.FAKE_NO_EXPORT !== "1") {
     fs.mkdirSync(outputDir, { recursive: true });
     fs.writeFileSync(path.join(outputDir, "export.json"), JSON.stringify({
@@ -142,6 +161,7 @@ function writeExportAndExit() {
     }));
   }
 
+  await linger("FAKE_SLEEP_AFTER_EXPORT_MS");
   if (process.env.FAKE_EXIT) process.exit(Number(process.env.FAKE_EXIT));
 }
 
@@ -158,5 +178,5 @@ if (Number.isFinite(floodBytes) && floodBytes > 0) {
   }
   process.stdout.write("", writeExportAndExit);
 } else {
-  writeExportAndExit();
+  await writeExportAndExit();
 }

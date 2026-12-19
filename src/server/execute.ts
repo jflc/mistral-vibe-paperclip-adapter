@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { redactDiagnosticText, type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import {
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   ensureAbsoluteDirectory,
@@ -103,6 +103,8 @@ async function runAttempt(
   const tap = createAttemptOutputTap(sessionId);
   try {
     const args = buildVibeArgs(config, sessionId, outputDir, resume);
+    // Do not report an invocation that a cancel already ruled out.
+    cancellation.throwIfCancelled();
     await ctx.onMeta?.({
       adapterType: type,
       command: config.command,
@@ -229,27 +231,51 @@ function summarizeResumeEvidence(
 interface CancelledResultOptions {
   /** Whether a provider attempt process has spawned (selects the shape). */
   providerWorkStarted: boolean;
-  /** The stored session before this run, preserved on cancellation. */
+  /** The stored session to keep when no attempt result can name one. */
   previousSession: VibeSessionParams | null;
-  /** Whether the adapter's own SIGKILL escalation timer fired. */
+  /** The stored session was verified missing before the cancel landed. */
+  previousMissing?: boolean;
+  resumeEvidence?: ResumeEvidenceSummary | null;
+  /** The settled attempt, when one exists. */
+  attempt?: {
+    result: AttemptResult;
+    config: VibeAdapterConfig;
+    /** It resumed a stored session that is not verified missing. */
+    keepSession: boolean;
+  };
+  /** Whether every process of the run is confirmed gone. */
+  stopped: boolean;
+  /** Whether the adapter's own SIGKILL escalation was needed. */
   forced: boolean;
-  /** The settled attempt process, when one exists. */
-  proc?: AttemptResult["proc"];
 }
 
 /**
- * Builds the cancellation result. Operator cancellation dominates
- * classification (errorCode, errorFamily, executionRecovery, session
- * disposition); `timedOut` stays factual from the settled attempt so a
- * concurrent SDK timeout is not masked. The cancellation path never acts on
- * the resume disposition: no retry, no clear — the stored session is
- * preserved, a deliberate deviation from the timeout path's signal-tolerant
- * clear (retry.ts), because a cancel reflects operator intent rather than
- * session state and the host has already classified the run as cancelled.
+ * Builds the cancellation result. Operator cancellation dominates the error
+ * classification, while a settled attempt keeps what is factual about it: exit
+ * status, timeout, usage, cost, model and summary.
+ *
+ * `interrupted` recovery evidence is never emitted: nothing Vibe reports after
+ * being signalled shows that its tool actions settled. Only the pre-spawn
+ * `bootstrap` claim can be verified.
+ *
+ * Session: a resumed session is kept unless it was verified missing, even where
+ * the timeout path would clear it (retry.ts), because a cancel reflects
+ * operator intent rather than session state. A new session is returned only
+ * when the attempt produced output or an export.
  */
 function cancelledExecutionResult(options: CancelledResultOptions): AdapterExecutionResult {
-  const { providerWorkStarted, previousSession, forced, proc } = options;
-  const acknowledgedAt = new Date().toISOString();
+  const {
+    providerWorkStarted,
+    previousSession,
+    previousMissing = false,
+    resumeEvidence = null,
+    attempt,
+    stopped,
+    forced,
+  } = options;
+  const acknowledgement = stopped
+    ? { executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString(), forced } }
+    : {};
   if (!providerWorkStarted) {
     // Bootstrap: cancelled before the first attempt's process spawned.
     return {
@@ -260,27 +286,44 @@ function cancelledExecutionResult(options: CancelledResultOptions): AdapterExecu
       errorMessage: "Stopped before provider startup",
       errorFamily: null,
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-      resultJson: { executionCancellation: { state: "acknowledged", acknowledgedAt, forced } },
+      resultJson: acknowledgement,
       clearSession: false,
     };
   }
-  // Interrupted: provider work started. A fresh cancelled run has no prior
-  // session; null identifiers plus clearSession: false read as "nothing was
-  // cleared" under the type-forced sessionPreserved: true literal.
-  return {
-    exitCode: proc?.exitCode ?? null,
-    signal: proc?.signal ?? null,
-    timedOut: proc?.timedOut ?? false,
+  const classification = {
     errorCode: "cancelled",
     errorMessage: "Run cancelled by operator",
     errorFamily: null,
-    executionRecovery: { kind: "interrupted", providerStopped: true, sessionPreserved: true, actionOutcomes: "settled" },
-    resultJson: { executionCancellation: { state: "acknowledged", acknowledgedAt, forced } },
-    clearSession: false,
+  };
+  if (attempt) {
+    const { result, config, keepSession } = attempt;
+    const settled = toExecutionResult(result, config, {
+      clearSession: previousMissing,
+      dropSessionIdentifiers: !keepSession && !result.exportShowsWork && result.tap.stdoutCharsObserved === 0,
+      resumeEvidence,
+    });
+    return { ...settled, ...classification, resultJson: { ...settled.resultJson, ...acknowledgement } };
+  }
+  return {
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    ...classification,
+    resultJson: { ...(resumeEvidence ? { resumeEvidence } : {}), ...acknowledgement },
+    clearSession: previousMissing,
     sessionId: previousSession?.sessionId ?? null,
     sessionParams: previousSession ? { ...previousSession } : undefined,
     sessionDisplayId: previousSession?.sessionId ?? null,
   };
+}
+
+/** Best effort: a logging failure must not turn a cancellation into an error. */
+async function warnDuringCancellation(ctx: AdapterExecutionContext, message: string): Promise<void> {
+  try {
+    await ctx.onLog("stderr", `[paperclip-vibe] ${message}\n`);
+  } catch {
+    // The result still reports the cancellation.
+  }
 }
 
 async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
@@ -294,7 +337,28 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
   await ctx.onCancellationReady?.();
 
   let previous: VibeSessionParams | null = null;
+  let previousMissing = false;
+  let resumeEvidence: ResumeEvidenceSummary | null = null;
   let cancellation: RunCancellation | null = null;
+
+  const cancelled = async (
+    providerWorkStarted: boolean,
+    attempt?: CancelledResultOptions["attempt"],
+  ): Promise<AdapterExecutionResult> => {
+    // Wait for the processes first: `forced` is only known once they are gone.
+    const stopped = (await cancellation?.settle()) ?? true;
+    if (!stopped) await warnDuringCancellation(ctx, "could not confirm that every Vibe process exited");
+    return cancelledExecutionResult({
+      providerWorkStarted,
+      previousSession: previous,
+      previousMissing,
+      resumeEvidence,
+      attempt,
+      stopped,
+      forced: cancellation?.forced ?? false,
+    });
+  };
+
   try {
     if (ctx.signal?.aborted) throw new RunCancelledError(false);
     const config = readConfig(ctx.config);
@@ -312,14 +376,6 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
     const sessionId = resume ? stored.sessionId : randomUUID();
     const prompt = promptForRun(ctx, config, resume);
     const first = await runAttempt(ctx, config, env, prompt, sessionId, resume, cancellation);
-    if (ctx.signal?.aborted) {
-      return cancelledExecutionResult({
-        providerWorkStarted: true,
-        previousSession: previous,
-        forced: cancellation.forced,
-        proc: first.proc,
-      });
-    }
     const evidence: VibeResumeEvidence = {
       resume,
       timedOut: first.proc.timedOut,
@@ -331,24 +387,25 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
       patternMatched: first.tap.patternMatched,
     };
     const verdict = describeResumeDisposition(evidence);
-    if (verdict.disposition === "retried") {
-      // The retry's own pre-spawn checkpoint is the between-attempts guard: a
-      // cancel landing here throws RunCancelledError with providerWorkStarted
-      // already true, so the retry never spawns and the verdict — computed
-      // from a normally-settled attempt — is never acted on.
+    const retrying = verdict.disposition === "retried";
+    if (retrying) {
+      // A cancel from here on must not hand back the dead session.
+      previous = null;
+      previousMissing = true;
+      resumeEvidence = summarizeResumeEvidence(verdict, evidence, first, sessionId);
+    }
+    if (ctx.signal?.aborted) {
+      return await cancelled(true, { result: first, config, keepSession: resume && !retrying });
+    }
+    if (retrying) {
+      // The retry's own checkpoints are the between-attempts guard: a cancel
+      // landing there throws RunCancelledError with providerWorkStarted already
+      // true, so the retry never spawns.
       const retry = await runAttempt(ctx, config, env, prompt, randomUUID(), false, cancellation);
       if (ctx.signal?.aborted) {
-        return cancelledExecutionResult({
-          providerWorkStarted: true,
-          previousSession: previous,
-          forced: cancellation.forced,
-          proc: retry.proc,
-        });
+        return await cancelled(true, { result: retry, config, keepSession: false });
       }
-      return toExecutionResult(retry, config, {
-        clearSession: true,
-        resumeEvidence: summarizeResumeEvidence(verdict, evidence, first, sessionId),
-      });
+      return toExecutionResult(retry, config, { clearSession: true, resumeEvidence });
     }
     const clear = verdict.disposition === "cleared";
     return toExecutionResult(first, config, {
@@ -358,21 +415,15 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
     });
   } catch (error) {
     if (error instanceof RunCancelledError) {
-      return cancelledExecutionResult({
-        providerWorkStarted: error.providerWorkStarted,
-        previousSession: previous,
-        forced: cancellation?.forced ?? false,
-      });
+      return await cancelled(error.providerWorkStarted);
     }
     if (ctx.signal?.aborted) {
       // Abort-dominant: any other error thrown while the run is cancelled
       // (for example the help probe failing because we killed it) reports
-      // cancelled rather than a setup error.
-      return cancelledExecutionResult({
-        providerWorkStarted: cancellation?.providerWorkStarted ?? false,
-        previousSession: previous,
-        forced: cancellation?.forced ?? false,
-      });
+      // cancelled rather than a setup error, but leaves a trace in the log.
+      const message = error instanceof Error ? error.message : String(error);
+      await warnDuringCancellation(ctx, `error while cancelling: ${redactDiagnosticText(message).slice(0, 2000)}`);
+      return await cancelled(cancellation?.providerWorkStarted ?? false);
     }
     throw error;
   } finally {
@@ -391,6 +442,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       return cancelledExecutionResult({
         providerWorkStarted: error.providerWorkStarted,
         previousSession: null,
+        stopped: true,
         forced: false,
       });
     }

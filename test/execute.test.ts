@@ -577,12 +577,7 @@ test("cancellation mid-attempt terminates the process group and settles cleanup 
   const result = await settleWithin(resultPromise, 10000, "execute");
   const elapsed = Date.now() - abortedAt;
   assert.equal(result.errorCode, "cancelled");
-  assert.deepEqual(result.executionRecovery, {
-    kind: "interrupted",
-    providerStopped: true,
-    sessionPreserved: true,
-    actionOutcomes: "settled",
-  });
+  assert.equal(result.executionRecovery, undefined);
   assert.equal(result.signal, "SIGTERM");
   assert.equal(result.timedOut, false);
   assert.equal(executionCancellationOf(result).forced, false);
@@ -622,6 +617,52 @@ test("escalates to SIGKILL after the grace period when the child ignores SIGTERM
   assert.ok(elapsed < 15000, `escalation took too long: ${elapsed}ms`);
 });
 
+async function assertProcessExits(pid: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+      return;
+    }
+    assert.ok(Date.now() < deadline, `process ${pid} is still running`);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+}
+
+test("kills a tool subprocess that ignores SIGTERM before acknowledging cancellation", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const harness = await makeHarness(t, { graceSec: 1 }, { FAKE_SLEEP_MS: "60000" });
+  const pidFile = path.join(harness.root, "stubborn.pid");
+  (harness.config.env as Record<string, string>).FAKE_STUBBORN_CHILD_PIDFILE = pidFile;
+  const controller = new AbortController();
+  const runId = "run-cancel-subprocess";
+  reapOnCleanup(t, runId);
+  const { ctx } = makeContext(harness, null, runId, { signal: controller.signal });
+  const resultPromise = execute(ctx);
+  // Aborting before the pid is written could signal the subprocess before its trap exists.
+  await waitForRecords(pidFile, 1, 10000);
+  const pid = Number((await fs.readFile(pidFile, "utf8")).trim());
+  t.after(() => {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  });
+  const abortedAt = Date.now();
+  controller.abort();
+  const result = await settleWithin(resultPromise, 10000, "execute");
+  const elapsed = Date.now() - abortedAt;
+  await assertProcessExits(pid, 2000);
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(executionCancellationOf(result).state, "acknowledged");
+  assert.equal(executionCancellationOf(result).forced, true);
+  assert.ok(elapsed >= 900, `expected escalation after ~1s grace, took ${elapsed}ms`);
+});
+
 test("cancellation between attempts prevents the fresh-session retry", async (t) => {
   const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1" });
   const controller = new AbortController();
@@ -638,21 +679,18 @@ test("cancellation between attempts prevents the fresh-session retry", async (t)
   });
   const result = await settleWithin(execute(ctx), 10000, "execute");
   assert.equal(result.errorCode, "cancelled");
-  assert.deepEqual(result.executionRecovery, {
-    kind: "interrupted",
-    providerStopped: true,
-    sessionPreserved: true,
-    actionOutcomes: "settled",
-  });
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, STALE_SESSION_ID);
+  assert.equal(result.executionRecovery, undefined);
+  assert.equal(result.clearSession, true);
+  assert.equal(result.sessionId, null);
+  assert.equal(result.sessionParams, undefined);
+  assert.equal(resumeEvidenceOf(result).droppedSessionId, STALE_SESSION_ID);
   // The retry never spawned: only the probe and the first attempt ran.
   assert.equal((await captures(harness)).length, 1);
   assert.equal((await invocations(harness)).length, 2);
   assert.equal(runningProcesses.get(runId), undefined);
 });
 
-test("cancellation during the fresh-session retry terminates it and preserves the prior session", async (t) => {
+test("cancellation during a silent fresh-session retry drops the dead session and stores none", async (t) => {
   const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_SLEEP_MS: "60000" });
   const controller = new AbortController();
   const runId = "run-cancel-retry";
@@ -666,8 +704,9 @@ test("cancellation during the fresh-session retry terminates it and preserves th
   const result = await settleWithin(resultPromise, 10000, "execute");
   assert.equal(result.errorCode, "cancelled");
   assert.equal(result.signal, "SIGTERM");
-  assert.equal(result.clearSession, false);
-  assert.equal(result.sessionId, STALE_SESSION_ID);
+  assert.equal(result.clearSession, true);
+  assert.equal(result.sessionId, null);
+  assert.equal(result.sessionParams, undefined);
   assert.equal((await captures(harness)).length, 2);
   assert.equal((await invocations(harness)).length, 3);
   assert.equal(runningProcesses.get(runId), undefined);
@@ -718,19 +757,14 @@ test("kills a child whose spawn raced with cancellation and tolerates a double a
   // If the deferred re-check were broken, the child would sleep 60 s.
   const result = await settleWithin(execute(ctx), 15000, "execute");
   assert.equal(result.errorCode, "cancelled");
-  assert.deepEqual(result.executionRecovery, {
-    kind: "interrupted",
-    providerStopped: true,
-    sessionPreserved: true,
-    actionOutcomes: "settled",
-  });
+  assert.equal(result.executionRecovery, undefined);
   assert.equal(runningProcesses.get(runId), undefined);
 });
 
 test("reports cancellation over a concurrent timeout while keeping timedOut factual", async (t) => {
   const harness = await makeHarness(
     t,
-    { timeoutSec: 2, graceSec: 2 },
+    { timeoutSec: 4, graceSec: 5 },
     { FAKE_SLEEP_MS: "60000", FAKE_IGNORE_SIGTERM: "1" },
   );
   const controller = new AbortController();
@@ -740,14 +774,185 @@ test("reports cancellation over a concurrent timeout while keeping timedOut fact
   const resultPromise = execute(ctx);
   await waitForRecords(harness.capturePath, 1, 10000);
   controller.abort();
-  // Timeline: adapter SIGTERM at abort (survived); SDK timeout at 2.0 s sets
+  // Timeline: adapter SIGTERM at abort (survived); SDK timeout at 4 s sets
   // timedOut and SIGTERMs (survived); the adapter's SIGKILL lands at
-  // abort+2 s, before the SDK's own SIGKILL at 4.0 s.
-  const result = await settleWithin(resultPromise, 15000, "execute");
+  // abort+5 s, before the SDK's own SIGKILL at 9 s. The fake CLI therefore has
+  // up to 4 s to start.
+  const result = await settleWithin(resultPromise, 20000, "execute");
   assert.equal(result.errorCode, "cancelled");
   assert.equal(result.timedOut, true);
   assert.equal(result.signal, "SIGKILL");
   assert.equal(executionCancellationOf(result).forced, true);
-  assert.equal(result.executionRecovery?.kind, "interrupted");
+  assert.equal(result.executionRecovery, undefined);
   assert.equal(runningProcesses.get(runId), undefined);
+});
+
+/** Resolves once the CLI process has exited, while the SDK may still be draining its output. */
+async function childExited(runId: string): Promise<void> {
+  const child = runningProcesses.get(runId)?.child;
+  while (child && child.exitCode === null && child.signalCode === null) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("keeps usage, cost and the new session when cancelled after the export is written", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_SLEEP_AFTER_EXPORT_MS: "60000" });
+  const controller = new AbortController();
+  const runId = "run-cancel-exported";
+  reapOnCleanup(t, runId);
+  const { ctx, meta } = makeContext(harness, null, runId, { signal: controller.signal });
+  const resultPromise = execute(ctx);
+  await waitForRecords(harness.capturePath, 1, 10000);
+  const outputDir = argValue((await captures(harness))[0], "--output-dir");
+  assert.ok(outputDir);
+  await waitForRecords(path.join(outputDir, "export.json"), 1, 10000);
+  controller.abort();
+  const result = await settleWithin(resultPromise, 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.errorFamily, null);
+  assert.equal(result.executionRecovery, undefined);
+  assert.equal(executionCancellationOf(result).state, "acknowledged");
+  assert.deepEqual(result.usage, { inputTokens: 123, outputTokens: 45, cachedInputTokens: 6 });
+  assert.equal(result.usageBasis, "per_run");
+  assert.equal(result.costUsd, 0.25);
+  assert.equal(result.provider, "mistral");
+  assert.equal(result.model, "fake-model");
+  assert.equal(result.summary, "Done");
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, meta[0]?.context?.sessionId);
+  assert.equal(result.sessionParams?.sessionId, result.sessionId);
+  assert.equal(JSON.stringify(result).includes("do-not-return"), false);
+});
+
+test("returns the new session when a fresh run is cancelled after producing output", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_SLEEP_AFTER_OUTPUT_MS: "60000" });
+  const controller = new AbortController();
+  const runId = "run-cancel-output";
+  reapOnCleanup(t, runId);
+  const { ctx, meta } = makeContext(harness, null, runId, {
+    signal: controller.signal,
+    onLog: async (stream: "stdout" | "stderr") => {
+      if (stream === "stdout") controller.abort();
+    },
+  });
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.clearSession, false);
+  assert.equal(result.sessionId, meta[0]?.context?.sessionId);
+  assert.equal(result.usage, undefined);
+});
+
+test("replaces the dead session with the retry's when cancelled after the retry produced output", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_SLEEP_AFTER_OUTPUT_MS: "60000" });
+  const controller = new AbortController();
+  const runId = "run-cancel-retry-output";
+  reapOnCleanup(t, runId);
+  const { ctx, meta } = makeContext(harness, staleSession(harness), runId, {
+    signal: controller.signal,
+    onLog: async (stream: "stdout" | "stderr") => {
+      if (stream === "stdout") controller.abort();
+    },
+  });
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.clearSession, true);
+  assert.notEqual(result.sessionId, STALE_SESSION_ID);
+  assert.equal(result.sessionId, meta[1]?.context?.sessionId);
+  assert.equal(resumeEvidenceOf(result).disposition, "retried");
+});
+
+test("drops a verified-missing session when cancelled while its failed attempt drains", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1", FAKE_NO_EXPORT: "1" });
+  const controller = new AbortController();
+  const runId = "run-cancel-draining";
+  reapOnCleanup(t, runId);
+  const { ctx } = makeContext(harness, staleSession(harness), runId, {
+    signal: controller.signal,
+    onLog: async (stream: "stdout" | "stderr", chunk: string) => {
+      if (stream !== "stderr" || !chunk.includes("Session not found")) return;
+      await childExited(runId);
+      controller.abort();
+    },
+  });
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.clearSession, true);
+  assert.equal(result.sessionId, null);
+  assert.equal(executionCancellationOf(result).forced, false);
+  assert.equal((await captures(harness)).length, 1);
+});
+
+test("kills a leftover subprocess when cancelled after the CLI has already exited", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const harness = await makeHarness(t, { graceSec: 1 });
+  const pidFile = path.join(harness.root, "stubborn.pid");
+  (harness.config.env as Record<string, string>).FAKE_STUBBORN_CHILD_PIDFILE = pidFile;
+  const controller = new AbortController();
+  const runId = "run-cancel-leftover";
+  reapOnCleanup(t, runId);
+  t.after(async () => {
+    const pid = Number(await fs.readFile(pidFile, "utf8").catch(() => ""));
+    if (!pid) return;
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  });
+  const readFile = fs.readFile;
+  let registeredAtAbort: unknown = "not aborted";
+  t.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+    // The export is read after the SDK has dropped the run's process entry.
+    if (String(args[0]).endsWith("export.json")) {
+      registeredAtAbort = runningProcesses.get(runId);
+      controller.abort();
+    }
+    return readFile(...args);
+  });
+  const { ctx } = makeContext(harness, null, runId, { signal: controller.signal });
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(registeredAtAbort, undefined);
+  await assertProcessExits(Number(await readFile(pidFile, "utf8")), 2000);
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(executionCancellationOf(result).forced, true);
+  assert.equal(result.costUsd, 0.25);
+});
+
+test("does not report a retry that was cancelled before its invocation", async (t) => {
+  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1" });
+  const controller = new AbortController();
+  const runId = "run-cancel-before-meta";
+  reapOnCleanup(t, runId);
+  const { ctx, meta } = makeContext(harness, staleSession(harness), runId, { signal: controller.signal });
+  const mkdtemp = fs.mkdtemp;
+  const outputDirs: string[] = [];
+  t.mock.method(fs, "mkdtemp", async (prefix: string) => {
+    const directory = await mkdtemp(prefix);
+    if (prefix.endsWith("paperclip-vibe-") && outputDirs.push(directory) === 2) controller.abort();
+    return directory;
+  });
+  const result = await settleWithin(execute(ctx), 10000, "execute");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.clearSession, true);
+  assert.equal(meta.length, 1);
+  assert.equal(outputDirs.length, 2);
+  for (const directory of outputDirs) await assert.rejects(fs.stat(directory));
+});
+
+test("logs a redacted warning for an error that coincides with a cancel", async (t) => {
+  const harness = await makeHarness(t);
+  const controller = new AbortController();
+  const { ctx, logs } = makeContext(harness, null, "run-cancel-error", {
+    signal: controller.signal,
+    onMeta: async () => {
+      controller.abort();
+      throw new Error("could not record invocation: Authorization: Bearer example-credential");
+    },
+  });
+  const result = await execute(ctx);
+  assert.equal(result.errorCode, "cancelled");
+  const warning = logs.find((entry) => entry.chunk.startsWith("[paperclip-vibe]"));
+  assert.match(warning?.chunk ?? "", /could not record invocation/);
+  assert.equal(warning?.chunk.includes("example-credential"), false);
 });
