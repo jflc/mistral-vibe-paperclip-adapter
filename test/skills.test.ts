@@ -1173,6 +1173,50 @@ test("attributes a journaled cross-key link to the skill it was mounted for", as
   assert.ok(logs.some((chunk) => chunk.includes("still belongs to skill example/b")));
 });
 
+test("leaves a user link that reaches elsewhere through '..' on deselect and update", async (t) => {
+  for (const change of ["deselect", "update"]) {
+    const value = await fixture(t);
+    const recorded = await makeSource(value.root, "a/skill");
+    await makeSource(value.root, "b/skill");
+    await fs.mkdir(path.join(value.root, "b", "subdir"));
+    await fs.symlink(path.join(value.root, "b", "subdir"), path.join(value.root, "a", "alias"));
+    setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "extra", source: recorded }]);
+    await syncSkills(value.ctx, [EXTRA_KEY]);
+    // Lexically a/skill, but the filesystem reaches b/skill.
+    const userText = `${value.root}/a/alias/../skill`;
+    await fs.unlink(linkPath(value, "extra"));
+    await fs.symlink(userText, linkPath(value, "extra"));
+    if (change === "update") catalogEntry(value, EXTRA_KEY).source = await makeSource(value.root, "v2");
+    const snapshot = await syncSkills(value.ctx, change === "update" ? [EXTRA_KEY] : []);
+    assert.equal(await fs.readlink(linkPath(value, "extra")), userText);
+    assert.equal((await readState(value))?.links.extra, undefined);
+    const entry = snapshot.entries.find((candidate) => candidate.runtimeName === "extra");
+    assert.equal(entry?.state, "external");
+  }
+});
+
+test("judges an operational '..' link by the directory it really reaches", async (t) => {
+  const value = await fixture(t);
+  await makeSource(value.root, "b/skill");
+  await fs.mkdir(path.join(value.root, "b", "subdir"));
+  await fs.mkdir(path.join(value.vibeHome, "skills"));
+  await fs.symlink(path.join(value.root, "b", "subdir"), path.join(value.root, "alias"));
+  // Collapsed lexically this is <root>/skill, which does not exist.
+  await fs.symlink(`${value.root}/alias/../skill`, linkPath(value, "paperclip"));
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.includes("different from the catalog selection")));
+});
+
+test("still manages a relative link that has no '..' segment", async (t) => {
+  const value = await fixture(t);
+  const source = await makeSource(path.join(value.vibeHome, "skills"), "bundled");
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "extra", source }]);
+  await fs.symlink("bundled", linkPath(value, "extra"));
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  await syncSkills(value.ctx, []);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+});
+
 test("keeps the old link while a rename cannot be mounted, then removes it", async (t) => {
   for (const key of [OPERATIONAL_KEY, EXTRA_KEY]) {
     const { value, v1, v2 } = await installAtOldName(t, key);

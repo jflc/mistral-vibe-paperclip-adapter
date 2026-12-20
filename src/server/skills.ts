@@ -84,11 +84,11 @@ interface LoadedSkills {
   warnings: string[];
 }
 
-interface LiveTarget {
-  kind: "symlink" | "directory" | "file";
-  /** Resolved link target for symlinks; the path itself otherwise. */
-  targetPath: string;
-}
+/**
+ * Resolved link target for symlinks; the path itself otherwise. Null for a
+ * symlink whose target cannot be compared lexically, which is never ours.
+ */
+type LiveTarget = InstalledSkillTarget;
 
 type Inspection =
   | { status: "present"; live: LiveTarget }
@@ -114,6 +114,18 @@ function hasUnsafeKey(loaded: LoadedSkills, ...keys: (string | undefined)[]): bo
   return keys.some((key) => key !== undefined && loaded.unsafeKeys.has(normalizedKey(key)));
 }
 
+const LINK_SEPARATOR = process.platform === "win32" ? /[\\/]/ : "/";
+
+/**
+ * Where a link's text leads, or null when it has a ".." segment: collapsing
+ * ".." lexically can name a different directory from the one the filesystem
+ * reaches through a symlinked parent. The adapter never writes such text.
+ */
+function resolveLinkText(linkPath: string, text: string): string | null {
+  if (text.split(LINK_SEPARATOR).includes("..")) return null;
+  return path.resolve(path.dirname(linkPath), text);
+}
+
 /**
  * Fresh lstat + readlink of one skills-directory entry. Only ENOENT means
  * "absent": any other error is indeterminate and must never be treated as
@@ -134,25 +146,28 @@ async function inspectLiveTarget(target: string): Promise<Inspection> {
     } catch (error) {
       return { status: "error", message: errorMessage(error) };
     }
-    return { status: "present", live: { kind: "symlink", targetPath: path.resolve(path.dirname(target), linked) } };
+    return { status: "present", live: { kind: "symlink", targetPath: resolveLinkText(target, linked) } };
   }
   return { status: "present", live: { kind: stat.isDirectory() ? "directory" : "file", targetPath: target } };
 }
 
 /** Lexical ownership match against a record (source or journaled previousSource). */
-function matchesRecord(targetPath: string, record: ManagedSkillLinkRecord | undefined): boolean {
-  if (!record) return false;
+function matchesRecord(targetPath: string | null, record: ManagedSkillLinkRecord | undefined): boolean {
+  if (!record || targetPath === null) return false;
   if (samePath(targetPath, record.source)) return true;
   return record.previousSource !== undefined && samePath(targetPath, record.previousSource);
 }
 
 /** A symlink Paperclip may remove: it matches the record, or points exactly at the catalog source. */
 function isOwnedLink(live: LiveTarget, record: ManagedSkillLinkRecord | undefined, catalogSource: string): boolean {
-  return live.kind === "symlink" && (matchesRecord(live.targetPath, record) || samePath(live.targetPath, catalogSource));
+  if (live.kind !== "symlink" || live.targetPath === null) return false;
+  return matchesRecord(live.targetPath, record) || samePath(live.targetPath, catalogSource);
 }
 
-function linksTo(inspection: Inspection, source: string): boolean {
-  return inspection.status === "present" && inspection.live.kind === "symlink" && samePath(inspection.live.targetPath, source);
+function linksTo(inspection: Inspection, source: string | null): boolean {
+  if (inspection.status !== "present" || inspection.live.kind !== "symlink") return false;
+  const { targetPath } = inspection.live;
+  return source !== null && targetPath !== null && samePath(targetPath, source);
 }
 
 /** The key a link was mounted for, or null when the record does not vouch for the link. */
@@ -323,7 +338,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
    * verified (expectedTargetPath); anything else is kept. The dirent is
    * confirmed gone before the caller drops the record.
    */
-  const removeVerifiedLink = async (target: string, expectedTargetPath: string): Promise<"removed" | "failed" | "reappeared"> => {
+  const removeVerifiedLink = async (target: string, expectedTargetPath: string | null): Promise<"removed" | "failed" | "reappeared"> => {
     const recheck = await inspectLiveTarget(target);
     if (recheck.status === "error") {
       warnings.push(`Could not re-inspect a skill link before removal; keeping it and its record: ${recheck.message}`);
@@ -578,7 +593,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       else if (removed === "reappeared") warnings.push(`Stale skill ${name} changed during cleanup and was kept.`);
       continue;
     }
-    if (live.kind !== "symlink" && samePath(live.targetPath, entry.source)) {
+    if (live.kind !== "symlink" && live.targetPath !== null && samePath(live.targetPath, entry.source)) {
       warnings.push(`Stale skill ${name} was not removed because it is not a symlink.`);
       continue;
     }
@@ -713,7 +728,8 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
   const operational = loaded.entries.find((entry) => isOperationalKey(entry.key));
   if (!operational || !loaded.desiredKeys.has(operational.key)) return null;
   if (!SAFE_SKILL_NAME.test(operational.runtimeName)) return null;
-  const inspected = await inspectLiveTarget(path.join(loaded.skillsHome, operational.runtimeName));
+  const linkPath = path.join(loaded.skillsHome, operational.runtimeName);
+  const inspected = await inspectLiveTarget(linkPath);
   if (inspected.status === "error") {
     return new SkillMountError(
       `The Paperclip operational skill (${PAPERCLIP_OPERATIONAL_SKILL_KEY}, runtime name "${operational.runtimeName}") could not be inspected; refusing to start the run without Paperclip API access.`,
@@ -723,8 +739,8 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
   if (live?.kind === "symlink") {
     // Our own link for another skill is not the operational skill.
     const owner = managedKeyOf(live, loaded.links.state.links[operational.runtimeName]);
-    if ((owner === null || isOperationalKey(owner)) && (await usableSkillDirectory(live.targetPath))) {
-      if (!samePath(live.targetPath, operational.source)) {
+    if ((owner === null || isOperationalKey(owner)) && (await usableSkillDirectory(linkPath))) {
+      if (!linksTo(inspected, operational.source)) {
         warnings.push(`Operational skill ${operational.key} is mounted from a source different from the catalog selection; running with the mounted version.`);
       }
       return null;
@@ -763,7 +779,7 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
   for (const [name, record] of Object.entries(loaded.links.state.links)) {
     const live = installed.get(name);
     if (!live || live.kind !== "symlink" || !live.targetPath) continue;
-    const owner = managedKeyOf({ kind: "symlink", targetPath: live.targetPath }, record);
+    const owner = managedKeyOf(live, record);
     if (owner === null) continue;
     const index = entries.findIndex((entry) => entry.runtimeName === name);
     const current = index >= 0 ? entries[index] : undefined;
@@ -819,8 +835,20 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
   return { ...base, entries: merged };
 }
 
+/** adapter-utils collapses ".." in link text; drop those targets so such a link never reads as managed. */
+async function readComparableSkillTargets(skillsHome: string): Promise<Map<string, InstalledSkillTarget>> {
+  const installed = await readInstalledSkillTargets(skillsHome);
+  for (const [name, target] of installed) {
+    if (target.kind !== "symlink") continue;
+    const linkPath = path.join(skillsHome, name);
+    const text = await fs.readlink(linkPath).catch(() => null);
+    if (text !== null && resolveLinkText(linkPath, text) === null) installed.set(name, { ...target, targetPath: null });
+  }
+  return installed;
+}
+
 async function snapshot(loaded: LoadedSkills, applyWarnings: string[]): Promise<AdapterSkillSnapshot> {
-  const installed = await readInstalledSkillTargets(loaded.skillsHome);
+  const installed = await readComparableSkillTargets(loaded.skillsHome);
   const base = buildPersistentSkillSnapshot({
     adapterType: type,
     availableEntries: loaded.entries,
