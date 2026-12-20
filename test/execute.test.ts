@@ -967,3 +967,26 @@ test("fails the run before spawn when the operational skill cannot be mounted", 
   assert.match(result.errorMessage ?? "", /paperclipai\/paperclip\/paperclip/);
   assert.equal((await captures(harness)).length, 0);
 });
+
+test("runs with a warning when a usable older operational skill is mounted", async (t) => {
+  const harness = await makeHarness(t);
+  // Pre-upgrade residue: a legacy link to v1, no state file, catalog on v2.
+  const v1 = path.join(harness.root, "operational-v1");
+  const v2 = path.join(harness.root, "operational-v2");
+  for (const dir of [v1, v2]) {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "SKILL.md"), "---\nname: paperclip\n---\n");
+  }
+  await fs.mkdir(path.join(harness.vibeHome, "skills"), { recursive: true });
+  await fs.symlink(v1, path.join(harness.vibeHome, "skills", "paperclip"));
+  harness.config.paperclipRuntimeSkills = [
+    { key: "paperclipai/paperclip/paperclip", runtimeName: "paperclip", source: v2 },
+  ];
+  const { ctx, logs } = makeContext(harness);
+  const result = await execute(ctx);
+  // The mounted v1 skill is usable, so the run proceeds with a warning
+  // instead of bricking the upgrade (main warned and ran too).
+  assert.equal((await captures(harness)).length, 1);
+  assert.notEqual(result.errorCode, "vibe_adapter_setup_error");
+  assert.ok(logs.some((entry) => entry.chunk.includes("different from the catalog selection")));
+});

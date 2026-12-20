@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type { AdapterSkillContext } from "@paperclipai/adapter-utils";
 import { listSkills, syncSkills, syncSkillsForRun, SkillMountError } from "../src/server/skills.js";
+import { withSkillSyncLock } from "../src/server/skill-lock.js";
 import { skillLinksStatePath, type SkillLinksState, type SkillSyncScope } from "../src/server/skill-state.js";
 import { type } from "../src/metadata.js";
 
@@ -166,6 +167,9 @@ test("does not prune managed links when the catalog field is absent", async (t) 
   assert.equal(extra?.managed, true);
   assert.equal(extra?.state, "stale");
   assert.equal(extra?.key, EXTRA_KEY);
+  // The pruning gate is closed (absent field), so the detail must not claim
+  // the link will be removed on the next sync.
+  assert.ok(extra?.detail?.includes("kept until an authoritative catalog sync"));
 });
 
 test("does not prune managed links when catalog entries are dropped as malformed", async (t) => {
@@ -245,7 +249,7 @@ test("completes a pending journaled repoint after a crash", async (t) => {
   await fs.symlink(value.extraSource, linkPath(value, "extra"));
   await writeState(value, {
     version: 1,
-    scope: "company-1/agent-1",
+    scope: JSON.stringify([SCOPE.companyId, SCOPE.agentId]),
     links: { extra: { key: EXTRA_KEY, source: updated, previousSource: value.extraSource } },
   });
   catalogEntry(value, EXTRA_KEY).source = updated;
@@ -360,15 +364,19 @@ test("preserves a managed link the user repointed elsewhere", async (t) => {
   assert.ok(snapshot.warnings.some((warning) => warning.includes("no longer matches its recorded source")));
 });
 
-test("ignores a corrupt state file and re-adopts matching links", async (t) => {
+test("disables tracking on a corrupt state file without overwriting it", async (t) => {
   const value = await fixture(t);
   await syncSkills(value.ctx, [EXTRA_KEY]);
   await fs.writeFile(statePath(value), "not json{", "utf8");
   const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
-  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  // Fail-closed: tracking is disabled, the corrupt file is never overwritten,
+  // and the link is still handled via exact-match inference.
   assert.ok(snapshot.warnings.some((warning) => warning.includes("corrupt")));
-  const state = await readState(value);
-  assert.equal(state?.links.extra?.source, value.extraSource);
+  assert.equal(await fs.readFile(statePath(value), "utf8"), "not json{");
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  const entry = snapshot.entries.find((candidate) => candidate.key === EXTRA_KEY);
+  assert.equal(entry?.state, "installed");
+  assert.equal(entry?.managed, true);
 });
 
 test("drops unsafe runtime names from the state file", async (t) => {
@@ -483,7 +491,7 @@ test("preserves user-replaced links whose source is marked missing", async (t) =
   assert.equal(state?.links.extra, undefined);
 });
 
-test("warns without failing when the state file cannot be written", { skip: WIN32 }, async (t) => {
+test("aborts a repoint when the ownership record cannot be saved, then retries", { skip: WIN32 }, async (t) => {
   const value = await fixture(t);
   await syncSkills(value.ctx, [EXTRA_KEY]);
   const updated = await makeSource(value.root, "extra-v2");
@@ -492,9 +500,39 @@ test("warns without failing when the state file cannot be written", { skip: WIN3
   try {
     catalogEntry(value, EXTRA_KEY).source = updated;
     value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+    // The journal cannot be saved, so the repoint must not mutate the link.
     const logs = await runSync(value);
-    assert.equal(await fs.readlink(linkPath(value, "extra")), updated);
+    assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
     assert.ok(logs.some((chunk) => chunk.includes("Could not persist skill link state")));
+    assert.ok(logs.some((chunk) => chunk.includes("ownership record could not be saved")));
+  } finally {
+    await fs.chmod(stateDir, 0o755);
+  }
+  // Once the state directory is writable again, the repoint completes.
+  const logs = await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), updated);
+  const state = await readState(value);
+  assert.equal(state?.links.extra?.source, updated);
+  assert.deepEqual(logs, []);
+});
+
+test("fails the run path when ownership state cannot be saved before mount", { skip: WIN32 }, async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [catalogEntry(value, EXTRA_KEY)]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  const stateDir = path.dirname(statePath(value));
+  await fs.mkdir(stateDir, { recursive: true });
+  await fs.chmod(stateDir, 0o555);
+  try {
+    const logs: string[] = [];
+    await assert.rejects(
+      syncSkillsForRun(value.config, async (stream, chunk) => {
+        if (stream === "stderr") logs.push(chunk);
+      }, SCOPE),
+      (error: unknown) => error instanceof SkillMountError && error.message.includes(EXTRA_KEY),
+    );
+    await assert.rejects(fs.lstat(linkPath(value, "extra")));
+    assert.ok(logs.some((chunk) => chunk.includes("ownership record could not be saved")));
   } finally {
     await fs.chmod(stateDir, 0o755);
   }
@@ -507,13 +545,15 @@ test("logs skill warnings with the paperclip-skills prefix on the run path", asy
   assert.ok(logs.some((chunk) => chunk.startsWith("[paperclip-skills] ") && chunk.includes("unsafe")));
 });
 
-test("disables state tracking for empty scope ids", async (t) => {
+test("defers new installs when scope ids are empty (tracking disabled)", async (t) => {
   const value = await fixture(t);
   const ctx: AdapterSkillContext = { agentId: "", companyId: "company-1", adapterType: type, config: value.config };
   const snapshot = await syncSkills(ctx, [EXTRA_KEY]);
-  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  // No durable tracking → no new untracked links.
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
   await assert.rejects(fs.lstat(path.join(value.vibeHome, "paperclip-skill-links")));
   assert.ok(snapshot.warnings.some((warning) => warning.includes("tracking is disabled")));
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("was not mounted")));
 });
 
 test("uses fixed-length hash filenames for long scope ids", async (t) => {
@@ -599,4 +639,376 @@ test("fails the run path when the operational skill is conflicted", async (t) =>
     (error: unknown) => error instanceof SkillMountError && error.message.includes(OPERATIONAL_KEY),
   );
   assert.ok(logs.some((chunk) => chunk.includes("a different entry already exists")));
+});
+
+test("handles runtime names that collide with Object.prototype", async (t) => {
+  const value = await fixture(t);
+  const userDir = await makeSource(value.root, "user-skill");
+  await fs.mkdir(path.join(value.vibeHome, "skills"), { recursive: true });
+  await fs.symlink(userDir, linkPath(value, "constructor"));
+  await fs.symlink(userDir, linkPath(value, "toString"));
+  setCatalog(value, [
+    { key: "example/ctor", runtimeName: "constructor", source: value.extraSource },
+    { key: "example/tostring", runtimeName: "toString", source: value.extraSource },
+  ]);
+  const snapshot = await syncSkills(value.ctx, ["example/ctor", "example/tostring"]);
+  // No crash: inherited properties are never treated as ownership records.
+  assert.equal(await fs.readlink(linkPath(value, "constructor")), userDir);
+  assert.equal(await fs.readlink(linkPath(value, "toString")), userDir);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("a different entry already exists")));
+});
+
+test("retains ownership records when link inspection fails", { skip: WIN32 }, async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+  const home = path.join(value.vibeHome, "skills");
+  await fs.chmod(home, 0o000);
+  try {
+    setCatalog(value, []);
+    const snapshot = await syncSkills(value.ctx, []);
+    // EACCES is not absence: records are retained and nothing is pruned.
+    const state = await readState(value);
+    assert.ok(state?.links.extra);
+    assert.ok(state?.links.paperclip);
+    assert.ok(snapshot.warnings.some((warning) => warning.includes("Could not inspect")));
+  } finally {
+    await fs.chmod(home, 0o755);
+  }
+  // Once inspection works again, the authoritative empty catalog prunes.
+  await syncSkills(value.ctx, []);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  await assert.rejects(fs.lstat(linkPath(value, "paperclip")));
+});
+
+test("dedupe keeps the operational entry over an earlier duplicate name", async (t) => {
+  const value = await fixture(t);
+  const fakeSource = await makeSource(value.root, "fake-operational");
+  setCatalog(value, [
+    { key: "example/fake", runtimeName: "paperclip", source: fakeSource },
+    catalogEntry(value, OPERATIONAL_KEY),
+  ]);
+  const snapshot = await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("example/fake") && warning.includes(OPERATIONAL_KEY)));
+  const state = await readState(value);
+  assert.equal(state?.links.paperclip?.source, value.operationalSource);
+});
+
+test("dedupe keeps a desired entry over an earlier undesired duplicate name", async (t) => {
+  const value = await fixture(t);
+  const undesiredSource = await makeSource(value.root, "undesired-shared");
+  const desiredSource = await makeSource(value.root, "desired-shared");
+  setCatalog(value, [
+    { key: "example/undesired", runtimeName: "shared", source: undesiredSource },
+    { key: "example/desired", runtimeName: "shared", source: desiredSource },
+  ]);
+  const snapshot = await syncSkills(value.ctx, ["example/desired"]);
+  assert.equal(await fs.readlink(linkPath(value, "shared")), desiredSource);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("example/undesired") && warning.includes("example/desired")));
+});
+
+test("detects the operational skill by normalized key, not exact case", async (t) => {
+  const value = await fixture(t);
+  const variantKey = "PaperclipAI/Paperclip/Paperclip";
+  setCatalog(value, [{ key: variantKey, runtimeName: "paperclip", source: value.operationalSource }]);
+  // Without a conflict the run path mounts and runs.
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  // A user directory at the name is not usable: the run fails fast.
+  await fs.unlink(linkPath(value, "paperclip"));
+  await fs.mkdir(linkPath(value, "paperclip"), { recursive: true });
+  const logs: string[] = [];
+  await assert.rejects(
+    syncSkillsForRun(value.config, async (stream, chunk) => {
+      if (stream === "stderr") logs.push(chunk);
+    }, SCOPE),
+    (error: unknown) => error instanceof SkillMountError,
+  );
+});
+
+test("keeps the last-known operational link when its source is marked missing", async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY)]);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  catalogEntry(value, OPERATIONAL_KEY).sourceStatus = "missing";
+  const snapshot = await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("keeping the last-known link")));
+  // The old source still exists and is usable, so the run path proceeds.
+  await runSync(value);
+  // If the old source is gone too, nothing usable remains and the run fails.
+  await fs.rm(value.operationalSource, { recursive: true, force: true });
+  const logs: string[] = [];
+  await assert.rejects(
+    syncSkillsForRun(value.config, async (stream, chunk) => {
+      if (stream === "stderr") logs.push(chunk);
+    }, SCOPE),
+    (error: unknown) => error instanceof SkillMountError,
+  );
+});
+
+test("preserves a user symlink chain that merely resolves to a recorded source", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  // The user replaces the managed link with their own chain: skills/extra ->
+  // alias -> extraSource. Lexical ownership must not match through the alias.
+  const alias = path.join(value.root, "user-alias");
+  await fs.symlink(value.extraSource, alias);
+  await fs.unlink(linkPath(value, "extra"));
+  await fs.symlink(alias, linkPath(value, "extra"));
+  setCatalog(value, catalog(value).filter((entry) => entry.key !== EXTRA_KEY));
+  const snapshot = await syncSkills(value.ctx, []);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), alias);
+  const state = await readState(value);
+  assert.equal(state?.links.extra, undefined);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("no longer matches its recorded source")));
+});
+
+test("the mutex serializes one home and parallelizes distinct homes", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const section = async (): Promise<void> => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    active -= 1;
+  };
+  await Promise.all([
+    withSkillSyncLock("/tmp/mutex-test-home-a", section),
+    withSkillSyncLock("/tmp/mutex-test-home-a", section),
+    withSkillSyncLock("/tmp/mutex-test-home-a", section),
+  ]);
+  assert.equal(maxActive, 1);
+  maxActive = 0;
+  await Promise.all([
+    withSkillSyncLock("/tmp/mutex-test-home-a", section),
+    withSkillSyncLock("/tmp/mutex-test-home-b", section),
+  ]);
+  assert.equal(maxActive, 2);
+});
+
+test("prunes stale links even when the catalog contains an unrelated unsafe runtime name", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  setCatalog(value, [{ key: "example/evil", runtimeName: "../evil", source: "/nonexistent" }]);
+  const snapshot = await syncSkills(value.ctx, []);
+  // The unsafe entry's key (example/evil) is unrelated to the tracked key, so
+  // it must not freeze cleanup: the stale link is pruned (issue #10).
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  const state = await readState(value);
+  assert.equal(state?.links.extra, undefined);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("unsafe")));
+  assert.ok(!snapshot.warnings.some((warning) => warning.includes("shares its key")));
+});
+
+test("keeps a tracked link when an unsafe catalog entry shares its key", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  // Same key as the tracked link, but an unmountable runtime name: the
+  // assignment is ambiguous, so pruning must not touch the verified link.
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "../extra", source: value.extraSource }]);
+  const snapshot = await syncSkills(value.ctx, []);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  const state = await readState(value);
+  assert.ok(state?.links.extra);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("shares its key")));
+  const extra = snapshot.entries.find((entry) => entry.runtimeName === "extra");
+  assert.ok(extra?.detail?.includes("kept while an unsafe catalog entry shares its key"));
+});
+
+test("does not repoint when an unsafe catalog entry shares the key", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const updated = await makeSource(value.root, "extra-v2");
+  setCatalog(value, [
+    { key: EXTRA_KEY, runtimeName: "extra", source: updated },
+    { key: EXTRA_KEY, runtimeName: "../evil", source: updated },
+  ]);
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  // The safe entry would repoint, but the same-key unsafe entry makes the
+  // assignment ambiguous: the verified link is kept.
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("shares its key")));
+});
+
+test("does not overwrite state that could not be read", { skip: WIN32 }, async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const filePath = statePath(value);
+  await fs.chmod(filePath, 0o000);
+  try {
+    const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+    assert.ok(snapshot.warnings.some((warning) => warning.includes("could not be read")));
+    assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  } finally {
+    await fs.chmod(filePath, 0o644);
+  }
+  // The unreadable file was not overwritten: the original record survives.
+  const state = await readState(value);
+  assert.equal(state?.links.extra?.source, value.extraSource);
+});
+
+test("keeps a usable older operational link when the new source has vanished", async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY)]);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  const v2 = path.join(value.root, "operational-v2");
+  await makeSource(value.root, "operational-v2");
+  catalogEntry(value, OPERATIONAL_KEY).source = v2;
+  // The selected v2 source vanishes without the host flagging it missing.
+  await fs.rm(v2, { recursive: true, force: true });
+  const snapshot = await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  // The repoint is aborted: the usable v1 link and its record are kept.
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("selected source is not usable")));
+  const state = await readState(value);
+  assert.equal(state?.links.paperclip?.source, value.operationalSource);
+  // The run path proceeds with the usable older version, with a warning.
+  value.config.paperclipSkillSync = { desiredSkills: [OPERATIONAL_KEY] };
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.includes("different from the catalog selection")));
+});
+
+test("treats an unreadable SKILL.md as an unusable source", { skip: WIN32 }, async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY)]);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  const v2 = await makeSource(value.root, "operational-v2");
+  catalogEntry(value, OPERATIONAL_KEY).source = v2;
+  await fs.chmod(path.join(v2, "SKILL.md"), 0o000);
+  try {
+    const snapshot = await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+    assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+    assert.ok(snapshot.warnings.some((warning) => warning.includes("selected source is not usable")));
+  } finally {
+    await fs.chmod(path.join(v2, "SKILL.md"), 0o644);
+  }
+  // Readable again: the repoint completes.
+  await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), v2);
+});
+
+test("the mutex shares one lock across aliased parents of a missing home", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vibe-mutex-alias-"));
+  try {
+    const realParent = path.join(root, "real-parent");
+    await fs.mkdir(realParent, { recursive: true });
+    const aliasParent = path.join(root, "alias-parent");
+    await fs.symlink(realParent, aliasParent);
+    // The home itself does not exist yet under either spelling.
+    const viaAlias = path.join(aliasParent, "newhome");
+    const viaReal = path.join(realParent, "newhome");
+    let active = 0;
+    let maxActive = 0;
+    const section = async (): Promise<void> => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      active -= 1;
+    };
+    await Promise.all([
+      withSkillSyncLock(viaAlias, section),
+      withSkillSyncLock(viaReal, section),
+    ]);
+    assert.equal(maxActive, 1);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("gates destructive pass-1 cleanup on a partially malformed catalog", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const otherSource = await makeSource(value.root, "other-source");
+  // Key EXTRA_KEY's entry is dropped as malformed (empty source); another key
+  // takes over the same runtime name. The catalog is not trustworthy, so the
+  // still-desired key's link must not be removed via the other entry.
+  setCatalog(value, [
+    { key: EXTRA_KEY, runtimeName: "extra", source: "" },
+    { key: "example/other", runtimeName: "extra", source: otherSource },
+  ]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  const state = await readState(value);
+  assert.ok(state?.links.extra);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("cleanup is disabled")));
+});
+
+test("reports a pending update as stale, not installed", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const updated = await makeSource(value.root, "extra-v2");
+  catalogEntry(value, EXTRA_KEY).source = updated;
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  // listSkills without a sync: the link still points at the old source.
+  const snapshot = await listSkills(value.ctx);
+  const entry = snapshot.entries.find((candidate) => candidate.key === EXTRA_KEY);
+  assert.equal(entry?.managed, true);
+  assert.equal(entry?.state, "stale");
+  assert.ok(entry?.detail?.includes("source update pending"));
+});
+
+test("defers install when the selected source is not usable", async (t) => {
+  const value = await fixture(t);
+  // The selected source path does not exist (and was never flagged missing).
+  const gone = path.join(value.root, "never-created-source");
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "extra", source: gone }]);
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("selected source is not usable")));
+  assert.equal(snapshot.entries.find((entry) => entry.key === EXTRA_KEY)?.state, "missing");
+  // The run path fails fast for the desired skill.
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await assert.rejects(
+    syncSkillsForRun(value.config, async () => {}, SCOPE),
+    (error: unknown) => error instanceof SkillMountError && error.message.includes(EXTRA_KEY),
+  );
+});
+
+test("defers new installs while the state file is corrupt", async (t) => {
+  const value = await fixture(t);
+  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
+  await fs.writeFile(statePath(value), "not json{", "utf8");
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("corrupt")));
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("tracking is disabled")));
+  assert.equal(await fs.readFile(statePath(value), "utf8"), "not json{");
+});
+
+test("fails the run when a desired entry loses dedup to a different key", async (t) => {
+  const value = await fixture(t);
+  const sourceA = await makeSource(value.root, "dedup-a");
+  const sourceB = await makeSource(value.root, "dedup-b");
+  setCatalog(value, [
+    { key: "example/a", runtimeName: "shared", source: sourceA },
+    { key: "example/b", runtimeName: "shared", source: sourceB },
+  ]);
+  value.config.paperclipSkillSync = { desiredSkills: ["example/a", "example/b"] };
+  const logs: string[] = [];
+  await assert.rejects(
+    syncSkillsForRun(value.config, async (stream, chunk) => {
+      if (stream === "stderr") logs.push(chunk);
+    }, SCOPE),
+    (error: unknown) => error instanceof SkillMountError && error.message.includes("example/b") && error.message.includes("duplicates"),
+  );
+  // The winner is still mounted; only the dropped desired key fails the run.
+  assert.equal(await fs.readlink(linkPath(value, "shared")), sourceA);
+  assert.ok(logs.some((chunk) => chunk.includes("duplicates skill")));
+});
+
+test("does not fail the run when a dropped duplicate shares the winner's key", async (t) => {
+  const value = await fixture(t);
+  const sourceA = await makeSource(value.root, "dedup-same-a");
+  const sourceB = await makeSource(value.root, "dedup-same-b");
+  setCatalog(value, [
+    { key: "example/a", runtimeName: "shared", source: sourceA },
+    { key: "example/a", runtimeName: "shared", source: sourceB },
+  ]);
+  value.config.paperclipSkillSync = { desiredSkills: ["example/a"] };
+  // Same key twice: the skill is mounted via the winner, so the run proceeds.
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "shared")), sourceA);
 });

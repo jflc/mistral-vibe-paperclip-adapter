@@ -7,9 +7,14 @@ import path from "node:path";
  *
  * The state file lives outside `vibeHome/skills` (every dirent there is
  * reported as an installed skill) and is scoped per agent so agents sharing a
- * default `~/.vibe` never prune each other's links. It is treated as
+ * default `~/.vibe` never prune each other's records. It is treated as
  * untrusted, user-editable input: every record is validated on load and every
  * mutation is verified against the on-disk link before it is applied.
+ *
+ * Loading is fail-closed: only a clean ENOENT means "no state yet". Any other
+ * read problem (permission error, corrupt JSON, unsupported version, scope
+ * mismatch) disables tracking for that call and never overwrites the existing
+ * file, so ownership evidence is never destroyed by a transient failure.
  */
 
 export const SAFE_SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -36,14 +41,14 @@ export interface ManagedSkillLinkRecord {
 
 export interface SkillLinksState {
   version: number;
-  /** Raw `companyId/agentId`, stored for debuggability; the filename is the hash. */
+  /** Unambiguous JSON encoding of [companyId, agentId]; verified on load. */
   scope: string;
   links: Record<string, ManagedSkillLinkRecord>;
 }
 
 export interface LoadedSkillLinksState {
   state: SkillLinksState;
-  /** Null when the scope is invalid: state tracking is disabled for the call. */
+  /** Null when tracking is disabled for this call: nothing is persisted. */
   statePath: string | null;
   enabled: boolean;
   warnings: string[];
@@ -53,8 +58,15 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function scopeEncoding(scope: SkillSyncScope): string {
+  return JSON.stringify([scope.companyId, scope.agentId]);
+}
+
 function emptyState(scope: SkillSyncScope): SkillLinksState {
-  return { version: STATE_VERSION, scope: `${scope.companyId}/${scope.agentId}`, links: {} };
+  // Null-prototype dictionary: valid runtime names like "constructor" or
+  // "toString" must not resolve to inherited Object.prototype properties.
+  const links = Object.create(null) as Record<string, ManagedSkillLinkRecord>;
+  return { version: STATE_VERSION, scope: scopeEncoding(scope), links };
 }
 
 function validateScope(scope: SkillSyncScope): string | null {
@@ -71,16 +83,22 @@ function validateScope(scope: SkillSyncScope): string | null {
  * and no separator can appear in the name.
  */
 export function skillLinksStatePath(vibeHome: string, scope: SkillSyncScope): string {
-  const hash = createHash("sha256")
-    .update(JSON.stringify([scope.companyId, scope.agentId]))
-    .digest("hex")
-    .slice(0, 32);
+  const hash = createHash("sha256").update(scopeEncoding(scope)).digest("hex").slice(0, 32);
   return path.join(vibeHome, STATE_DIRECTORY, `${hash}.json`);
 }
 
 /** Normalize a configured source for comparison and for symlink text. */
 export function normalizeSkillSource(raw: string, cwd: string): string {
   return path.resolve(cwd, raw.trim());
+}
+
+/**
+ * Lexical equality of normalized absolute paths. Ownership never relies on
+ * realpath: a user's own symlink chain that merely resolves to a recorded
+ * source is not ours, and must not be adopted or removed because of it.
+ */
+export function samePath(a: string, b: string): boolean {
+  return path.normalize(a) === path.normalize(b);
 }
 
 /**
@@ -103,36 +121,43 @@ export async function loadSkillLinksState(vibeHome: string, scope: SkillSyncScop
     return { state: emptyState(scope), statePath: null, enabled: false, warnings };
   }
   const statePath = skillLinksStatePath(vibeHome, scope);
-  const disabled = { state: emptyState(scope), statePath, enabled: true, warnings };
+  const disabled = (warning: string): LoadedSkillLinksState => {
+    warnings.push(warning);
+    return { state: emptyState(scope), statePath: null, enabled: false, warnings };
+  };
 
   let raw: string;
   try {
     raw = await fs.readFile(statePath, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return disabled;
-    warnings.push(`Skill link state could not be read; ignoring it: ${errorMessage(error)}`);
-    return disabled;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { state: emptyState(scope), statePath, enabled: true, warnings };
+    }
+    return disabled(`Skill link tracking is disabled because the state file could not be read; it will not be overwritten: ${errorMessage(error)}`);
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    warnings.push("Skill link state is corrupt; ignoring it.");
-    return disabled;
+    return disabled("Skill link tracking is disabled because the state file is corrupt; remove or fix it to re-enable tracking. The file will not be overwritten.");
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    warnings.push("Skill link state is corrupt; ignoring it.");
-    return disabled;
+    return disabled("Skill link tracking is disabled because the state file has an unsupported shape; it will not be overwritten.");
   }
-  const record = parsed as Record<string, unknown>;
-  if (record.version !== STATE_VERSION || typeof record.links !== "object" || record.links === null || Array.isArray(record.links)) {
-    warnings.push("Skill link state has an unsupported shape; ignoring it.");
-    return disabled;
+  const file = parsed as Record<string, unknown>;
+  if (file.version !== STATE_VERSION) {
+    return disabled("Skill link tracking is disabled because the state file version is unsupported; it will not be overwritten.");
+  }
+  if (file.scope !== scopeEncoding(scope)) {
+    return disabled("Skill link tracking is disabled because the state file belongs to a different agent scope; it will not be overwritten.");
+  }
+  if (typeof file.links !== "object" || file.links === null || Array.isArray(file.links)) {
+    return disabled("Skill link tracking is disabled because the state file has an unsupported shape; it will not be overwritten.");
   }
 
   const state = emptyState(scope);
-  for (const [name, value] of Object.entries(record.links as Record<string, unknown>)) {
+  for (const [name, value] of Object.entries(file.links as Record<string, unknown>)) {
     if (!SAFE_SKILL_NAME.test(name)) {
       warnings.push(`Skill link state record for "${name}" was ignored because its runtime name is unsafe.`);
       continue;
@@ -161,11 +186,10 @@ export async function loadSkillLinksState(vibeHome: string, scope: SkillSyncScop
 
 /**
  * Atomically persist the state (unique temp file + rename in the same
- * directory). Failures only warn and report false: every decision re-verifies
- * against the on-disk link, so a lost persist degrades to a warning or
- * residue, never a wrong deletion. Process-crash safe; not power-loss safe
- * (no fsync). Callers keep their dirty flag on failure so the next persist
- * retries.
+ * directory). Failures only warn and report false: callers keep their dirty
+ * flag so the next persist retries, and journal-first mutations abort when
+ * the ownership record cannot be saved. Process-crash safe; not power-loss
+ * safe (no fsync).
  */
 export async function persistSkillLinksState(statePath: string, state: SkillLinksState, warnings: string[]): Promise<boolean> {
   const tmp = `${statePath}.${process.pid}.${randomUUID()}.tmp`;
@@ -179,30 +203,4 @@ export async function persistSkillLinksState(statePath: string, state: SkillLink
     warnings.push(`Could not persist skill link state: ${errorMessage(error)}`);
     return false;
   }
-}
-
-/**
- * Compare two paths the way ownership verification needs: lexical equality of
- * normalized absolute paths, or realpath equality when both exist on disk
- * (covers `/var` vs `/private/var` and symlinked source directories). A
- * dangling side falls back to lexical comparison only. Results are memoized
- * per sync.
- */
-export function createSamePath(): (a: string, b: string) => Promise<boolean> {
-  const realpathCache = new Map<string, Promise<string | null>>();
-  const realpath = (candidate: string): Promise<string | null> => {
-    let cached = realpathCache.get(candidate);
-    if (!cached) {
-      cached = fs.realpath(candidate).catch(() => null);
-      realpathCache.set(candidate, cached);
-    }
-    return cached;
-  };
-  return async (a, b) => {
-    const na = path.normalize(a);
-    const nb = path.normalize(b);
-    if (na === nb) return true;
-    const [ra, rb] = await Promise.all([realpath(na), realpath(nb)]);
-    return ra !== null && rb !== null && ra === rb;
-  };
 }

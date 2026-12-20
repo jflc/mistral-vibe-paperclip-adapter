@@ -1,11 +1,11 @@
 import fs from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { redactDiagnosticText } from "@paperclipai/adapter-utils";
 import type { AdapterSkillContext, AdapterSkillSnapshot } from "@paperclipai/adapter-utils";
 import {
   buildPersistentSkillSnapshot,
-  ensurePaperclipSkillSymlink,
   isPaperclipSkillSourceMissing,
   PAPERCLIP_OPERATIONAL_SKILL_KEY,
   readInstalledSkillTargets,
@@ -19,10 +19,10 @@ import { type } from "../metadata.js";
 import { readConfig, type VibeAdapterConfig } from "./config.js";
 import { withSkillSyncLock } from "./skill-lock.js";
 import {
-  createSamePath,
   loadSkillLinksState,
   normalizeSkillSource,
   persistSkillLinksState,
+  samePath,
   SAFE_SKILL_NAME,
   type LoadedSkillLinksState,
   type ManagedSkillLinkRecord,
@@ -70,9 +70,12 @@ interface LoadedSkills {
   catalogAuthoritative: boolean;
   /** Configured entries dropped as malformed; > 0 disables stale-link pruning. */
   normalizationDrops: number;
+  /** Normalized keys of catalog entries with unsafe runtime names. Reconciliation that would touch a link sharing one of these keys is skipped (the assignment is ambiguous); unrelated unsafe names block nothing. */
+  unsafeKeys: ReadonlySet<string>;
+  /** Desired keys whose catalog entry lost runtime-name dedup to a different key, so no entry mounts them. */
+  droppedDesiredKeys: string[];
   links: LoadedSkillLinksState;
   warnings: string[];
-  samePath: (a: string, b: string) => Promise<boolean>;
 }
 
 interface LiveTarget {
@@ -81,28 +84,59 @@ interface LiveTarget {
   targetPath: string | null;
 }
 
+type Inspection =
+  | { status: "present"; live: LiveTarget }
+  | { status: "absent" }
+  | { status: "error"; message: string };
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Fresh lstat + readlink of one skills-directory entry; null when absent. */
-async function readLiveTarget(target: string): Promise<LiveTarget | null> {
-  const stat = await fs.lstat(target).catch(() => null);
-  if (!stat) return null;
-  if (stat.isSymbolicLink()) {
-    const linked = await fs.readlink(target).catch(() => null);
-    return { kind: "symlink", targetPath: linked ? path.resolve(path.dirname(target), linked) : null };
-  }
-  return { kind: stat.isDirectory() ? "directory" : "file", targetPath: target };
+/** Key comparison normalization shared by operational detection and unsafe-key ambiguity checks. */
+function normalizedKey(key: string): string {
+  return key.trim().toLowerCase();
 }
 
-async function matchesRecord(
-  samePath: (a: string, b: string) => Promise<boolean>,
-  targetPath: string,
-  record: ManagedSkillLinkRecord | undefined,
-): Promise<boolean> {
+/** The operational skill key, compared the way the desired-skill resolver compares it. */
+function isOperationalKey(key: string): boolean {
+  return normalizedKey(key) === PAPERCLIP_OPERATIONAL_SKILL_KEY;
+}
+
+/** True when an unsafe-named catalog entry shares this key, making its assignment ambiguous. */
+function keyHasUnsafeCatalogEntry(loaded: LoadedSkills, key: string | undefined): boolean {
+  return key !== undefined && loaded.unsafeKeys.has(normalizedKey(key));
+}
+
+/**
+ * Fresh lstat + readlink of one skills-directory entry. Only ENOENT means
+ * "absent": any other error is indeterminate and must never be treated as
+ * absence (that would destroy ownership evidence on transient failures).
+ */
+async function inspectLiveTarget(target: string): Promise<Inspection> {
+  let stat;
+  try {
+    stat = await fs.lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "absent" };
+    return { status: "error", message: errorMessage(error) };
+  }
+  if (stat.isSymbolicLink()) {
+    let linked: string;
+    try {
+      linked = await fs.readlink(target);
+    } catch (error) {
+      return { status: "error", message: errorMessage(error) };
+    }
+    return { status: "present", live: { kind: "symlink", targetPath: path.resolve(path.dirname(target), linked) } };
+  }
+  return { status: "present", live: { kind: stat.isDirectory() ? "directory" : "file", targetPath: target } };
+}
+
+/** Lexical ownership match against a record (source or journaled previousSource). */
+function matchesRecord(targetPath: string, record: ManagedSkillLinkRecord | undefined): boolean {
   if (!record) return false;
-  if (await samePath(targetPath, record.source)) return true;
+  if (samePath(targetPath, record.source)) return true;
   return record.previousSource !== undefined && samePath(targetPath, record.previousSource);
 }
 
@@ -118,55 +152,99 @@ async function loadSkills(configValue: Record<string, unknown>, config: VibeAdap
       `${normalizationDrops === 1 ? "it is" : "they are"} malformed; stale skill link cleanup is disabled for this sync.`,
     );
   }
-  // Normalize sources (relative paths resolve against the workspace cwd) and
-  // dedupe runtime names case-insensitively: macOS/Windows filesystems cannot
-  // hold two entries that differ only by case. First entry wins.
+  // Desired skills are resolved against the raw catalog so dedupe can
+  // prioritize them: operational key first, then desired, then first-listed.
+  // A duplicate runtime name must never silently drop the desired or
+  // operational entry.
+  const desiredSkills = resolveLegacyPaperclipDesiredSkillNames(configValue, rawEntries);
+  const desiredSet = new Set(desiredSkills);
+  const priority = (entry: PaperclipSkillEntry): number =>
+    isOperationalKey(entry.key) ? 2 : desiredSet.has(entry.key) ? 1 : 0;
   const seen = new Map<string, PaperclipSkillEntry>();
   const entries: PaperclipSkillEntry[] = [];
+  const dropped: PaperclipSkillEntry[] = [];
   for (const raw of rawEntries) {
     const entry: PaperclipSkillEntry = { ...raw, source: normalizeSkillSource(raw.source, config.cwd) };
     const folded = entry.runtimeName.toLowerCase();
-    const earlier = seen.get(folded);
-    if (earlier) {
-      warnings.push(`Skipping skill ${entry.key} because its runtime name ${entry.runtimeName} duplicates skill ${earlier.key}.`);
+    const existing = seen.get(folded);
+    if (!existing) {
+      seen.set(folded, entry);
+      entries.push(entry);
       continue;
     }
-    seen.set(folded, entry);
-    entries.push(entry);
+    const kept = priority(entry) > priority(existing) ? entry : existing;
+    const droppedEntry = kept === entry ? existing : entry;
+    dropped.push(droppedEntry);
+    if (kept === entry) {
+      seen.set(folded, entry);
+      const index = entries.indexOf(existing);
+      if (index >= 0) entries[index] = entry;
+    }
+    warnings.push(`Skipping skill ${droppedEntry.key} because its runtime name ${droppedEntry.runtimeName} duplicates skill ${kept.key}.`);
   }
+  // Unsafe-named entries are never mounted; their keys make any reconciliation
+  // touching a link with the same key ambiguous (the catalog may be trying to
+  // reassign that key to an unmountable name). Computed pre-dedupe so a dropped
+  // unsafe entry still flags its key. Unrelated unsafe names block nothing.
+  const unsafeKeys = new Set(
+    rawEntries.filter((entry) => !SAFE_SKILL_NAME.test(entry.runtimeName)).map((entry) => normalizedKey(entry.key)),
+  );
+  // A desired entry that lost dedup to a different key has no entry left to
+  // mount it; the run-path post-condition fails such runs (OQ1 letter).
+  const keptKeys = new Set(entries.map((entry) => entry.key));
+  const droppedDesiredKeys = dropped
+    .filter((entry) => desiredSet.has(entry.key) && !keptKeys.has(entry.key))
+    .map((entry) => entry.key);
   const links = await loadSkillLinksState(config.vibeHome, scope);
   warnings.push(...links.warnings);
   return {
     config,
     entries,
-    desiredSkills: resolveLegacyPaperclipDesiredSkillNames(configValue, entries),
+    desiredSkills,
     skillsHome: path.join(config.vibeHome, "skills"),
     catalogAuthoritative,
     normalizationDrops,
+    unsafeKeys,
+    droppedDesiredKeys,
     links,
     warnings,
-    samePath: createSamePath(),
   };
 }
 
 async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   const warnings: string[] = [];
   const outcomes: DesiredSkillOutcome[] = [];
-  const { skillsHome, entries, desiredSkills, links, samePath } = loaded;
+  const { skillsHome, entries, desiredSkills, links } = loaded;
   const desired = new Set(desiredSkills);
   const state = links.state;
+  // Destructive cleanup (removals and repoints) only runs for an authoritative,
+  // faithfully parsed catalog with durable tracking. Non-destructive operations
+  // (install, no-op/adopt, conflicts) still run. Unsafe runtime names gate per
+  // key (keyHasUnsafeCatalogEntry), not globally: one unsafe name must not
+  // freeze every other skill's cleanup (that would resurrect issue #10).
+  const trustworthy = links.enabled && loaded.catalogAuthoritative && loaded.normalizationDrops === 0;
   let dirty = false;
 
-  const persist = async (): Promise<void> => {
-    if (!dirty || !links.statePath) return;
-    // Keep the dirty flag on failure so the next persist retries.
-    if (await persistSkillLinksState(links.statePath, state, warnings)) dirty = false;
+  /**
+   * Returns true when there is nothing left to save or the save succeeded.
+   * When tracking is disabled (no statePath) there is nothing to save and
+   * record-less operation proceeds; a failed save returns false so
+   * journal-first mutations can abort instead of losing ownership authority.
+   */
+  const persist = async (): Promise<boolean> => {
+    if (!dirty || !links.statePath) return true;
+    const ok = await persistSkillLinksState(links.statePath, state, warnings);
+    if (ok) dirty = false;
+    return ok;
   };
 
-  /** Never throws: EEXIST means a racer created the target; callers re-verify from disk. */
-  const ensureLink = async (source: string, target: string): Promise<void> => {
+  /**
+   * Plain symlink creation: never repairs or overwrites an existing entry.
+   * EEXIST means a racer created the target; callers re-read and re-verify.
+   */
+  const createLink = async (source: string, target: string): Promise<void> => {
     try {
-      await ensurePaperclipSkillSymlink(source, target);
+      await fs.symlink(source, target);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         warnings.push(`Could not create skill link: ${errorMessage(error)}`);
@@ -187,14 +265,28 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   };
 
   /**
-   * Mutate-first removal of a verified-owned link: unlink, then confirm the
-   * dirent is gone before the caller drops the record. "failed" means the
-   * unlink itself failed (warning already pushed); "reappeared" means
-   * something else took the name between unlink and the re-read.
+   * Mutate-first removal of a verified-owned link. The entry is re-inspected
+   * immediately before the unlink and must still be the same symlink that was
+   * verified (expectedTargetPath); anything else is kept. The dirent is
+   * confirmed gone before the caller drops the record.
    */
-  const removeVerifiedLink = async (target: string): Promise<"removed" | "failed" | "reappeared"> => {
+  const removeVerifiedLink = async (target: string, expectedTargetPath: string): Promise<"removed" | "failed" | "reappeared"> => {
+    const recheck = await inspectLiveTarget(target);
+    if (recheck.status === "error") {
+      warnings.push(`Could not re-inspect a skill link before removal; keeping it and its record: ${recheck.message}`);
+      return "failed";
+    }
+    if (recheck.status === "absent") return "removed";
+    if (recheck.live.kind !== "symlink" || recheck.live.targetPath === null || !samePath(recheck.live.targetPath, expectedTargetPath)) {
+      return "reappeared";
+    }
     if (!(await unlink(target))) return "failed";
-    return (await readLiveTarget(target)) ? "reappeared" : "removed";
+    const after = await inspectLiveTarget(target);
+    if (after.status === "error") {
+      warnings.push(`Could not confirm a skill link removal; keeping its record: ${after.message}`);
+      return "failed";
+    }
+    return after.status === "absent" ? "removed" : "reappeared";
   };
 
   const relinquish = async (name: string, record: ManagedSkillLinkRecord): Promise<void> => {
@@ -208,37 +300,70 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
    * Repoint a verified-owned link to a new source (decision branches 4 and 5
    * share this mutation). Journal-first: the record carries both the new
    * source and the on-disk previous source until the swap is verified, so a
-   * crash on either side still verifies against a known source. Failures
-   * keep or revert the record — ownership evidence is never deleted here.
+   * crash on either side still verifies against a known source. The journal
+   * must be saved before any disk mutation, and ownership is re-verified
+   * immediately before the unlink (the journal write is an await during which
+   * an external actor may replace the entry). Failures keep or revert the
+   * record — ownership evidence is never deleted here.
    */
   const repoint = async (entry: PaperclipSkillEntry, target: string, live: LiveTarget, record: ManagedSkillLinkRecord): Promise<DesiredOutcome> => {
     const name = entry.runtimeName;
+    if (!trustworthy) {
+      warnings.push(`Skill ${entry.key} was not updated because cleanup is disabled for this sync (catalog not authoritative); the existing link was kept.`);
+      return "update-failed";
+    }
+    if (keyHasUnsafeCatalogEntry(loaded, entry.key) || keyHasUnsafeCatalogEntry(loaded, record.key)) {
+      warnings.push(`Skill ${entry.key} was not updated because an unsafe catalog entry shares its key; the existing link was kept.`);
+      return "update-failed";
+    }
+    // Preflight the selected source before touching anything: repointing to an
+    // unusable source must not destroy a working older link (the narrowed
+    // fail-fast policy runs with a usable older version, not with nothing).
+    if (!(await usableSkillDirectory(entry.source))) {
+      warnings.push(`Skill ${entry.key} was not updated because the selected source is not usable; the existing link was kept.`);
+      return "update-failed";
+    }
     const previousSource = live.targetPath as string; // symlink branch: non-null
     state.links[name] = { key: entry.key, source: entry.source, previousSource };
     dirty = true;
-    await persist();
-    if (!(await unlink(target))) {
-      // The link is still at previousSource: revert the record to disk truth.
+    if (!(await persist())) {
+      state.links[name] = record;
+      dirty = true;
+      await persist();
+      warnings.push(`Skill ${entry.key} could not be updated because its ownership record could not be saved; the existing link was kept.`);
+      return "update-failed";
+    }
+    const recheck = await inspectLiveTarget(target);
+    if (recheck.status === "error") {
+      warnings.push(`Skill ${entry.key} could not be updated because the entry could not be re-inspected; the existing link was kept.`);
+      return "update-failed";
+    }
+    if (recheck.status === "present" && !(recheck.live.kind === "symlink" && recheck.live.targetPath !== null && samePath(recheck.live.targetPath, previousSource))) {
+      // The entry changed during the journal write: not verifiably ours.
+      await relinquish(name, record);
+      return "conflict";
+    }
+    if (recheck.status === "present" && !(await unlink(target))) {
       state.links[name] = { key: record.key, source: previousSource };
       dirty = true;
       await persist();
       warnings.push(`Skill ${entry.key} could not be updated to its new source; the existing link was kept.`);
       return "update-failed";
     }
-    await ensureLink(entry.source, target);
-    const after = await readLiveTarget(target);
-    if (after?.kind === "symlink" && after.targetPath !== null && await samePath(after.targetPath, entry.source)) {
+    await createLink(entry.source, target);
+    const after = await inspectLiveTarget(target);
+    if (after.status === "present" && after.live.kind === "symlink" && after.live.targetPath !== null && samePath(after.live.targetPath, entry.source)) {
       state.links[name] = { key: entry.key, source: entry.source };
       dirty = true;
       await persist();
       return "ok";
     }
-    if (!after) {
-      // Link absent: the journal record stays; the next sync retries.
-      warnings.push(`Skill ${entry.key} could not be updated to its new source; the update will be retried on the next sync.`);
-      return "update-failed";
+    if (after.status !== "present") {
+      // Nothing mounted: a mount failure, not a mere update failure.
+      warnings.push(`Skill ${entry.key} could not be updated to its new source and is now unmounted; the update will be retried on the next sync.`);
+      return "mount-failed";
     }
-    if (after.kind === "symlink" && after.targetPath !== null && await samePath(after.targetPath, previousSource)) {
+    if (after.live.kind === "symlink" && after.live.targetPath !== null && samePath(after.live.targetPath, previousSource)) {
       state.links[name] = { key: record.key, source: previousSource };
       dirty = true;
       await persist();
@@ -264,10 +389,22 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     const target = path.join(skillsHome, name);
     const isDesired = desired.has(key);
     const record = state.links[name];
-    const live = await readLiveTarget(target);
+    const inspected = await inspectLiveTarget(target);
+    if (inspected.status === "error") {
+      warnings.push(`Could not inspect skill entry ${name}; leaving it and its record untouched: ${inspected.message}`);
+      continue;
+    }
+    const live = inspected.status === "present" ? inspected.live : null;
 
-    // Missing source (desired or not): revoked content must not stay discoverable.
+    // Missing source: revoked content must not stay discoverable — except the
+    // operational skill, where a temporary materialization failure must not
+    // destroy a working setup (keep the last-known link and warn).
     if (isPaperclipSkillSourceMissing(entry)) {
+      if (isOperationalKey(key)) {
+        warnings.push(`Operational skill ${key} source is missing; keeping the last-known link ${name}.`);
+        if (isDesired) outcomes.push({ key, runtimeName: name, outcome: "skipped-missing" });
+        continue;
+      }
       if (!live) {
         if (record) {
           delete state.links[name];
@@ -281,10 +418,19 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         continue;
       }
       const owned = live.kind === "symlink" && live.targetPath !== null &&
-        (await matchesRecord(samePath, live.targetPath, record) || await samePath(live.targetPath, entry.source));
+        (matchesRecord(live.targetPath, record) || samePath(live.targetPath, entry.source));
       if (owned) {
-        // Mutate-first removal: unlink, verify absent, then drop the record.
-        const removed = await removeVerifiedLink(target);
+        if (keyHasUnsafeCatalogEntry(loaded, key) || keyHasUnsafeCatalogEntry(loaded, record?.key)) {
+          warnings.push(`Skill ${key} source is missing, but an unsafe catalog entry shares its key; keeping link ${name}.`);
+          if (isDesired) outcomes.push({ key, runtimeName: name, outcome: "update-failed" });
+          continue;
+        }
+        if (!trustworthy) {
+          warnings.push(`Skill ${key} source is missing, but cleanup is disabled for this sync (catalog not authoritative); keeping link ${name}.`);
+          if (isDesired) outcomes.push({ key, runtimeName: name, outcome: "update-failed" });
+          continue;
+        }
+        const removed = await removeVerifiedLink(target, live.targetPath as string);
         if (removed === "removed") {
           if (record) {
             delete state.links[name];
@@ -294,9 +440,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
           warnings.push(`Skill ${key} source is missing; removed managed link ${name}.`);
           if (isDesired) outcomes.push({ key, runtimeName: name, outcome: "removed-missing" });
         } else {
-          if (removed === "reappeared") {
-            warnings.push(`Skill ${name} changed during cleanup and was kept.`);
-          }
+          if (removed === "reappeared") warnings.push(`Skill ${name} changed during cleanup and was kept.`);
           if (isDesired) outcomes.push({ key, runtimeName: name, outcome: "update-failed" });
         }
         continue;
@@ -310,32 +454,63 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     if (isDesired) {
       let outcome: DesiredOutcome;
       if (!live) {
-        // Branch 1 — install, journal-first.
+        // Branch 1 — install. New mounts are deferred when durable tracking is
+        // unavailable (no untracked links that could never be cleaned up) and
+        // when the selected source is not usable. Otherwise the ownership
+        // record must be saved before the link is created; if it cannot be
+        // saved, do not mount (cleanup authority would be lost).
+        if (!links.enabled) {
+          warnings.push(`Skill ${key} was not mounted because ownership tracking is disabled; no untracked link was created.`);
+          outcome = "mount-failed";
+        } else if (!(await usableSkillDirectory(entry.source))) {
+          warnings.push(`Skill ${key} was not mounted because the selected source is not usable.`);
+          outcome = "mount-failed";
+        } else {
         const previous = record ? { ...record } : null;
         state.links[name] = { key, source: entry.source };
         dirty = true;
-        await persist();
-        await ensureLink(entry.source, target);
-        const after = await readLiveTarget(target);
-        if (after?.kind === "symlink" && after.targetPath !== null && await samePath(after.targetPath, entry.source)) {
-          await persist();
-          outcome = "ok";
-        } else {
+        if (!(await persist())) {
           if (previous) state.links[name] = previous;
           else delete state.links[name];
           dirty = true;
           await persist();
-          warnings.push(`Skill ${key} could not be mounted.`);
+          warnings.push(`Skill ${key} could not be mounted because its ownership record could not be saved.`);
           outcome = "mount-failed";
+        } else {
+          await createLink(entry.source, target);
+          const after = await inspectLiveTarget(target);
+          if (after.status === "error") {
+            // Indeterminate: the link may be on disk. Keep the committed
+            // journal record — never roll back on an inspection failure.
+            warnings.push(`Skill ${key} was created but could not be verified; keeping its ownership record: ${after.message}`);
+            continue;
+          }
+          if (after.status === "present" && after.live.kind === "symlink" && after.live.targetPath !== null && samePath(after.live.targetPath, entry.source)) {
+            await persist();
+            outcome = "ok";
+          } else {
+            if (previous) state.links[name] = previous;
+            else delete state.links[name];
+            dirty = true;
+            await persist();
+            if (after.status === "present") {
+              warnings.push(`Skill ${name} was not changed because a different entry already exists at ${target}.`);
+              outcome = "conflict";
+            } else {
+              warnings.push(`Skill ${key} could not be mounted.`);
+              outcome = "mount-failed";
+            }
+          }
+        }
         }
       } else if (live.kind !== "symlink" || live.targetPath === null) {
         // Branch 2 — occupied by a user-owned directory/file: never touched.
         warnings.push(`Skill ${name} was not changed because a different entry already exists at ${target}.`);
         if (record) await relinquish(name, record);
         outcome = "conflict";
-      } else if (await samePath(live.targetPath, entry.source)) {
-        // Branch 3 — already correct: no-op; upsert the record (adoption of
-        // pre-state-file links, and journal clearing after a crashed repoint).
+      } else if (samePath(live.targetPath, entry.source)) {
+        // Branch 3 — already correct (lexical): no-op; upsert the record
+        // (adoption of pre-state-file links, journal clearing after a crash).
         const existing = state.links[name];
         if (!existing || existing.key !== key || existing.source !== entry.source || existing.previousSource !== undefined) {
           state.links[name] = { key, source: entry.source };
@@ -343,10 +518,10 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
           await persist();
         }
         outcome = "ok";
-      } else if (record && await samePath(live.targetPath, record.source) && !(await samePath(record.source, entry.source))) {
+      } else if (record && samePath(live.targetPath, record.source) && !samePath(record.source, entry.source)) {
         // Branch 4 — verified-owned link at the recorded source: repoint.
         outcome = await repoint(entry, target, live, record);
-      } else if (record?.previousSource !== undefined && await samePath(live.targetPath, record.previousSource) && !(await samePath(live.targetPath, record.source))) {
+      } else if (record?.previousSource !== undefined && samePath(live.targetPath, record.previousSource) && !samePath(live.targetPath, record.source)) {
         // Branch 5 — pending journal from a crashed repoint: complete it.
         outcome = await repoint(entry, target, live, record);
       } else {
@@ -369,9 +544,17 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       continue;
     }
     const owned = live.kind === "symlink" && live.targetPath !== null &&
-      (await matchesRecord(samePath, live.targetPath, record) || await samePath(live.targetPath, entry.source));
+      (matchesRecord(live.targetPath, record) || samePath(live.targetPath, entry.source));
     if (owned) {
-      const removed = await removeVerifiedLink(target);
+      if (keyHasUnsafeCatalogEntry(loaded, key) || keyHasUnsafeCatalogEntry(loaded, record?.key)) {
+        warnings.push(`Stale skill link ${name} was kept because an unsafe catalog entry shares its key.`);
+        continue;
+      }
+      if (!trustworthy) {
+        warnings.push(`Stale skill link ${name} was kept because cleanup is disabled for this sync (catalog not authoritative).`);
+        continue;
+      }
+      const removed = await removeVerifiedLink(target, live.targetPath as string);
       if (removed === "removed") {
         if (record) {
           delete state.links[name];
@@ -383,7 +566,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       }
       continue;
     }
-    if (live.kind !== "symlink" && live.targetPath !== null && await samePath(live.targetPath, entry.source)) {
+    if (live.kind !== "symlink" && live.targetPath !== null && samePath(live.targetPath, entry.source)) {
       warnings.push(`Stale skill ${name} was not removed because it is not a symlink.`);
       continue;
     }
@@ -392,13 +575,18 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
 
   // Pass 2 — recorded links whose runtime name left the catalog. Runs only
   // for an authoritative, faithfully parsed catalog: an absent field
-  // (discovery fallback) or a partially malformed array must never authorize
-  // pruning. Removals happen even when the key is still desired (revocation
-  // wins); a warning is emitted in that case.
-  if (loaded.catalogAuthoritative && loaded.normalizationDrops === 0) {
+  // (discovery fallback) or malformed entries must never authorize pruning.
+  // Records whose key is shared with an unsafe-named catalog entry are kept
+  // (ambiguous assignment). Removals happen even when the key is still
+  // desired (revocation wins); a warning is emitted in that case.
+  if (trustworthy) {
     const catalogFolded = new Set(entries.map((entry) => entry.runtimeName.toLowerCase()));
     for (const [name, record] of Object.entries(state.links)) {
       if (catalogFolded.has(name.toLowerCase())) continue;
+      if (keyHasUnsafeCatalogEntry(loaded, record.key)) {
+        warnings.push(`Skill link ${name} (key ${record.key}) was kept because an unsafe catalog entry shares its key.`);
+        continue;
+      }
       if (!SAFE_SKILL_NAME.test(name)) {
         delete state.links[name];
         dirty = true;
@@ -406,17 +594,22 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         continue;
       }
       const target = path.join(skillsHome, name);
-      const live = await readLiveTarget(target);
-      if (!live) {
+      const inspected = await inspectLiveTarget(target);
+      if (inspected.status === "error") {
+        warnings.push(`Could not inspect skill link ${name}; keeping it and its record: ${inspected.message}`);
+        continue;
+      }
+      if (inspected.status === "absent") {
         // R2: nothing on disk — drop the record silently.
         delete state.links[name];
         dirty = true;
         await persist();
         continue;
       }
-      const owned = live.kind === "symlink" && live.targetPath !== null && await matchesRecord(samePath, live.targetPath, record);
+      const live = inspected.live;
+      const owned = live.kind === "symlink" && live.targetPath !== null && matchesRecord(live.targetPath, record);
       if (owned) {
-        const removed = await removeVerifiedLink(target);
+        const removed = await removeVerifiedLink(target, live.targetPath as string);
         if (removed === "removed") {
           delete state.links[name];
           dirty = true;
@@ -437,12 +630,32 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
 }
 
 /**
- * Run-path post-condition (fail-fast policy): a desired, available skill that
- * failed to mount, or the operational skill present in an authoritative
- * catalog but not mounted for any reason, fails the run before spawn.
- * Discovery mode never fails a run — its catalog is not authoritative.
+ * Does the link target resolve to an accessible skill directory with a
+ * readable SKILL.md? Used by the narrowed fail-fast policy: a run fails only
+ * when no usable operational skill is mounted, not when the mounted version
+ * differs from the catalog selection.
  */
-async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResult): Promise<SkillMountError | null> {
+async function usableSkillDirectory(targetPath: string): Promise<boolean> {
+  const resolved = await fs.realpath(targetPath).catch(() => null);
+  if (!resolved) return false;
+  const stat = await fs.stat(resolved).catch(() => null);
+  if (!stat?.isDirectory()) return false;
+  const skillMdPath = path.join(resolved, "SKILL.md");
+  const skillMd = await fs.stat(skillMdPath).catch(() => null);
+  if (!skillMd?.isFile()) return false;
+  // stat alone does not check read permission: verify the file is readable.
+  return fs.access(skillMdPath, fsConstants.R_OK).then(() => true).catch(() => false);
+}
+
+/**
+ * Run-path post-condition (narrowed fail-fast policy): a desired, available
+ * skill that failed to mount fails the run; the operational skill fails the
+ * run only when no usable skill is mounted at its name after the install
+ * attempt (a usable older version warns and runs). Discovery mode never fails
+ * a run — its catalog is not authoritative. An unsafe operational runtime
+ * name keeps main's warn-and-run behavior rather than bricking every run.
+ */
+async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResult, warnings: string[]): Promise<SkillMountError | null> {
   if (!loaded.catalogAuthoritative) return null;
   const desired = new Set(loaded.desiredSkills);
   for (const outcome of applied.outcomes) {
@@ -450,21 +663,34 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
       return new SkillMountError(`Paperclip skill ${outcome.key} could not be mounted; refusing to start the run without it.`);
     }
   }
-  const operational = loaded.entries.find((entry) => entry.key === PAPERCLIP_OPERATIONAL_SKILL_KEY);
-  // An unsafe operational runtime name can never be mounted (pass 1 skips it
-  // with a warning); failing every run over it would brick the agent, so the
-  // fatal check applies only to mountable names.
-  if (!operational || !desired.has(operational.key) || !SAFE_SKILL_NAME.test(operational.runtimeName)) return null;
-  const live = await readLiveTarget(path.join(loaded.skillsHome, operational.runtimeName));
-  const mounted = live?.kind === "symlink" && live.targetPath !== null &&
-    !isPaperclipSkillSourceMissing(operational) &&
-    await loaded.samePath(live.targetPath, operational.source);
-  if (!mounted) {
+  // A desired entry that lost runtime-name dedup to a different key has no
+  // entry left to mount it: fail the run (OQ1 letter), not just warn.
+  if (loaded.droppedDesiredKeys.length > 0) {
     return new SkillMountError(
-      `The Paperclip operational skill (${PAPERCLIP_OPERATIONAL_SKILL_KEY}) is not mounted; refusing to start the run without Paperclip API access.`,
+      `Paperclip skill ${loaded.droppedDesiredKeys[0]} could not be mounted because its runtime name duplicates another catalog entry; refusing to start the run without it.`,
     );
   }
-  return null;
+  const operational = loaded.entries.find((entry) => isOperationalKey(entry.key));
+  if (!operational || !desired.has(operational.key)) return null;
+  if (!SAFE_SKILL_NAME.test(operational.runtimeName)) return null;
+  const inspected = await inspectLiveTarget(path.join(loaded.skillsHome, operational.runtimeName));
+  if (inspected.status === "error") {
+    return new SkillMountError(
+      `The Paperclip operational skill (${PAPERCLIP_OPERATIONAL_SKILL_KEY}, runtime name "${operational.runtimeName}") could not be inspected; refusing to start the run without Paperclip API access.`,
+    );
+  }
+  const live = inspected.status === "present" ? inspected.live : null;
+  if (live && live.kind === "symlink" && live.targetPath !== null) {
+    if (await usableSkillDirectory(live.targetPath)) {
+      if (!samePath(live.targetPath, operational.source)) {
+        warnings.push(`Operational skill ${operational.key} is mounted from a source different from the catalog selection; running with the mounted version.`);
+      }
+      return null;
+    }
+  }
+  return new SkillMountError(
+    `The Paperclip operational skill (${PAPERCLIP_OPERATIONAL_SKILL_KEY}, runtime name "${operational.runtimeName}") is not mounted and usable; refusing to start the run without Paperclip API access.`,
+  );
 }
 
 /**
@@ -478,30 +704,38 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
   if (!loaded.links.enabled) return base;
   const desired = new Set(loaded.desiredSkills);
   const catalogFolded = new Set(loaded.entries.map((entry) => entry.runtimeName.toLowerCase()));
+  const catalogTrustworthy = loaded.catalogAuthoritative && loaded.normalizationDrops === 0;
   const entries = base.entries.map((entry) => ({ ...entry }));
   const managedKeys = new Set<string>();
 
   for (const [name, record] of Object.entries(loaded.links.state.links)) {
     const live = installed.get(name);
     if (!live || live.kind !== "symlink" || !live.targetPath) continue;
-    if (!(await matchesRecord(loaded.samePath, live.targetPath, record))) continue;
+    if (!matchesRecord(live.targetPath, record)) continue;
     const index = entries.findIndex((entry) => entry.runtimeName === name);
     const current = index >= 0 ? entries[index] : undefined;
     if (!current) continue;
     // A source-missing entry keeps adapter-utils' honest "missing" state.
     if (current.state === "missing" && current.sourcePath == null) continue;
     if (catalogFolded.has(name.toLowerCase())) {
-      const pendingUpdate = current.sourcePath != null && !(await loaded.samePath(live.targetPath, current.sourcePath));
+      const pendingUpdate = current.sourcePath != null && !samePath(live.targetPath, current.sourcePath);
       entries[index] = {
         ...current,
         managed: true,
         ...MANAGED_ORIGIN,
-        state: current.desired ? "installed" : "stale",
+        // A pending update means the mounted version is NOT the selected one:
+        // report stale rather than installed so the snapshot stays honest.
+        state: current.desired && !pendingUpdate ? "installed" : "stale",
         detail: pendingUpdate ? `${INSTALLED_DETAIL} (source update pending)` : INSTALLED_DETAIL,
       };
       managedKeys.add(current.key);
     } else {
       const stillDesired = desired.has(record.key);
+      const fate = !catalogTrustworthy
+        ? "kept until an authoritative catalog sync"
+        : keyHasUnsafeCatalogEntry(loaded, record.key)
+          ? "kept while an unsafe catalog entry shares its key"
+          : "removed on the next sync";
       entries[index] = {
         ...current,
         key: record.key,
@@ -510,8 +744,8 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
         ...MANAGED_ORIGIN,
         state: "stale",
         detail: stillDesired
-          ? "Managed link for a desired skill that is no longer in the Paperclip catalog; removed on the next sync."
-          : "Managed link no longer in the Paperclip catalog; removed on the next sync.",
+          ? `Managed link for a desired skill that is no longer in the Paperclip catalog; ${fate}.`
+          : `Managed link no longer in the Paperclip catalog; ${fate}.`,
       };
       managedKeys.add(record.key);
     }
@@ -574,7 +808,7 @@ export async function syncSkillsForRun(
     const loaded = await loadSkills(configValue, config, scope);
     const applied = await applySkills(loaded);
     warnings = [...loaded.warnings, ...applied.warnings];
-    return evaluateRunPostCondition(loaded, applied);
+    return evaluateRunPostCondition(loaded, applied, warnings);
   });
   // Log after releasing the lock: onLog can call back into the host, which
   // may synchronize skills again for the same vibeHome.
