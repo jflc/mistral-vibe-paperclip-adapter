@@ -1102,3 +1102,14 @@ test("operational failure names the tracking-disabled cause when no link exists"
   );
   await assert.rejects(fs.lstat(linkPath(value, "paperclip")));
 });
+
+test("disables tracking for a dangling state symlink without replacing it", async (t) => {
+  const value = await fixture(t);
+  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
+  await fs.symlink(path.join(value.root, "unmounted-volume", "state.json"), statePath(value));
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal((await fs.lstat(statePath(value))).isSymbolicLink(), true);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("tracking is disabled")));
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+});
+
