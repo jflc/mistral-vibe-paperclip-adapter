@@ -1826,3 +1826,78 @@ test("swaps the runtime names of two explicit skills", async (t) => {
   assert.equal(await fs.readlink(linkPath(value, "two")), a);
   assert.equal(await fs.readlink(linkPath(value, "one")), b);
 });
+
+test("does not retain a revoked owner's link just because another skill is mounted through it", async (t) => {
+  const value = await fixture(t);
+  const v1 = await makeSource(value.root, "v1");
+  const feedbackDir = await makeSource(value.root, "fb");
+  const operational = catalogEntry(value, OPERATIONAL_KEY);
+  setCatalog(value, [operational, { key: EXTRA_KEY, runtimeName: "old", source: v1 }]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await runSync(value);
+
+  const dependent = { key: "example/dependent", runtimeName: "dep", source: linkPath(value, "old") };
+  setCatalog(value, [
+    operational,
+    { key: EXTRA_KEY, runtimeName: "new", source: v1, sourceStatus: "missing" },
+    dependent,
+    { key: FEEDBACK_KEY, runtimeName: "old", source: feedbackDir },
+  ]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY, dependent.key] };
+  // Revocation wins: the dependent skill breaks and fails the run, not silently serving feedback content.
+  await assert.rejects(runSync(value), SkillMountError);
+  assert.notEqual(await fs.readlink(linkPath(value, "old")).catch(() => null), v1);
+  assert.notEqual(await fs.readlink(linkPath(value, "old")).catch(() => null), feedbackDir);
+});
+
+test("sees a retained rename fallback when deciding whether a takeover is safe", async (t) => {
+  const value = await fixture(t);
+  const v1 = await makeSource(value.root, "v1");
+  const feedbackDir = await makeSource(value.root, "fb");
+  const v2 = await makeSource(value.root, "v2");
+  const v3 = path.join(value.root, "v3");
+  const operational = catalogEntry(value, OPERATIONAL_KEY);
+  const b = { key: "example/b", runtimeName: "legacy", source: linkPath(value, "old") };
+  setCatalog(value, [operational, { key: EXTRA_KEY, runtimeName: "old", source: v1 }, b]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY, b.key] };
+  await runSync(value);
+
+  setCatalog(value, [
+    operational,
+    { key: EXTRA_KEY, runtimeName: "newA", source: v2 },
+    { ...b, runtimeName: "newB", source: v3 },
+    { key: FEEDBACK_KEY, runtimeName: "old", source: feedbackDir },
+  ]);
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "old")), v1);
+  assert.equal(await fs.readFile(path.join(linkPath(value, "legacy"), "SKILL.md"), "utf8"), await fs.readFile(path.join(v1, "SKILL.md"), "utf8"));
+
+  // Once B can mount independently, the name is released to the feedback skill.
+  await makeSource(value.root, "v3");
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "old")), feedbackDir);
+});
+
+test("an unrelated dangling external link does not veto a takeover", async (t) => {
+  const value = await fixture(t);
+  const v1 = await makeSource(value.root, "v1");
+  const feedbackDir = await makeSource(value.root, "fb");
+  const v2 = await makeSource(value.root, "v2");
+  const operational = catalogEntry(value, OPERATIONAL_KEY);
+  setCatalog(value, [operational, { key: EXTRA_KEY, runtimeName: "old", source: v1 }]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await runSync(value);
+
+  await fs.symlink(path.join(value.root, "absent", "unrelated"), linkPath(value, "b"), "dir");
+  const other = { key: "example/b", runtimeName: "b", source: value.extraSource };
+  setCatalog(value, [
+    operational,
+    { key: EXTRA_KEY, runtimeName: "new", source: v2 },
+    other,
+    { key: FEEDBACK_KEY, runtimeName: "old", source: feedbackDir },
+  ]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY, other.key] };
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "old")), feedbackDir);
+  assert.equal((await readState(value))?.links.old?.key, FEEDBACK_KEY);
+});

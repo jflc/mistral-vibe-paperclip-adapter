@@ -553,6 +553,22 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       if (result === true) return "depends";
       if (result === null) unknown = true;
     }
+    // A recorded link whose owner still awaits its mount stands in for it and
+    // is retained later, so it counts even though no catalog name points at it.
+    for (const [name, record] of Object.entries(state.links)) {
+      if (name === ownName || loaded.entries.some((candidate) => candidate.runtimeName === name)) continue;
+      const inspected = await inspectInstalledSkillTarget(path.join(skillsHome, name));
+      if (inspected.status === "error") {
+        unknown = true;
+        continue;
+      }
+      if (inspected.status !== "present" || inspected.live.kind !== "symlink" || !inspected.live.targetPath) continue;
+      const key = managedKeyOf(inspected.live, record);
+      if (key === null || !(await awaitsMount(key))) continue;
+      const result = await dependsOnLink(inspected.live.targetPath, target);
+      if (result === true) return "depends";
+      if (result === null) unknown = true;
+    }
     return unknown ? "unknown" : null;
   };
 
@@ -709,7 +725,9 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       if (dependent) {
         const reason = dependent === "depends" ? "another desired skill's mount is built on that link" : "it could not be verified that no desired skill's mount is built on that link";
         warnings.push(`Skill ${entry.key} was not mounted at ${entry.runtimeName}: ${reason}.`);
-        protectedNames.add(entry.runtimeName);
+        // Only an owner that is still authorized to mount keeps the name; a
+        // revoked one is pruned as usual (and the dependent skill fails the run).
+        if (mountableEntries(loaded, owner).length > 0) protectedNames.add(entry.runtimeName);
         continue;
       }
     }
@@ -841,23 +859,27 @@ async function usableSkillDirectory(targetPath: string): Promise<boolean> {
   return (await skillDirectoryState(targetPath)) === "usable";
 }
 
-/**
- * True when resolving `source` passes through the entry at `target` itself, so
- * pointing `target` at `source` would make a loop. Compares physical identity
- * (dev/ino) of every prefix of the source path: lstat follows symlinked
- * parents but not the last component, so an alias of the skills directory and
- * a path below the link are both caught, while an unrelated alias of the same
- * directory is not. Null when the answer cannot be established. This only ever
- * vetoes a mutation; it never establishes ownership. It examines the lexical
- * prefixes of `source`, not every hop of a symlink chain the final component
- * may lead into.
- */
 /** The directory entry at `entryPath` with its parents resolved but its own name left unfollowed. */
 async function canonicalEntry(entryPath: string): Promise<string> {
   const resolved = path.join(await fs.realpath(path.dirname(entryPath)), path.basename(entryPath));
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+/**
+ * True when resolving `source` passes through the entry at `target` itself, so
+ * pointing `target` at `source` would make a loop. Compares physical identity
+ * (dev/ino) of every prefix of the source path: lstat follows symlinked
+ * parents but not the last component, so an alias of the skills directory and
+ * a path below the link are both caught, while an unrelated alias of the same
+ * directory is not. A prefix that does not exist (ENOENT/ENOTDIR) cannot be a
+ * working dependency: the path is dead, so the answer is false. Null when the
+ * answer cannot be established (any other error, or the target itself cannot
+ * be inspected). This only ever vetoes a mutation; it never establishes
+ * ownership. It examines the lexical prefixes of `source`, not every hop of a
+ * symlink chain the final component may lead into. On a filesystem with no
+ * inode numbers that is also case-insensitive (outside Windows), a source
+ * spelled with different casing than the link can be missed.
+ */
 async function dependsOnLink(source: string, target: string): Promise<boolean | null> {
   try {
     const link = await fs.lstat(target, { bigint: true });
@@ -869,11 +891,17 @@ async function dependsOnLink(source: string, target: string): Promise<boolean | 
     let prefix = root;
     for (const part of source.slice(root.length).split(path.sep).filter(Boolean)) {
       prefix = path.join(prefix, part);
-      if (hasIdentity) {
-        const stats = await fs.lstat(prefix, { bigint: true });
-        if (stats.ino === link.ino && stats.dev === link.dev) return true;
-      } else if ((await canonicalEntry(prefix)) === canonicalTarget) {
-        return true;
+      try {
+        if (hasIdentity) {
+          const stats = await fs.lstat(prefix, { bigint: true });
+          if (stats.ino === link.ino && stats.dev === link.dev) return true;
+        } else if ((await canonicalEntry(prefix)) === canonicalTarget) {
+          return true;
+        }
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code === "ENOENT" || code === "ENOTDIR") return false;
+        return null;
       }
     }
     return false;
