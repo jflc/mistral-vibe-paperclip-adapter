@@ -541,8 +541,10 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
    */
   const dependentMount = async (target: string, ownName: string): Promise<"depends" | "unknown" | null> => {
     let unknown = false;
+    const scanned = new Set<string>([ownName]);
     for (const other of loaded.entries) {
-      if (!desired.has(other.key) || !SAFE_SKILL_NAME.test(other.runtimeName) || other.runtimeName === ownName) continue;
+      if (!desired.has(other.key) || !SAFE_SKILL_NAME.test(other.runtimeName) || scanned.has(other.runtimeName)) continue;
+      scanned.add(other.runtimeName);
       const inspected = await inspectInstalledSkillTarget(path.join(skillsHome, other.runtimeName));
       if (inspected.status === "error") {
         unknown = true;
@@ -556,7 +558,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     // A recorded link whose owner still awaits its mount stands in for it and
     // is retained later, so it counts even though no catalog name points at it.
     for (const [name, record] of Object.entries(state.links)) {
-      if (name === ownName || loaded.entries.some((candidate) => candidate.runtimeName === name)) continue;
+      if (scanned.has(name)) continue;
       const inspected = await inspectInstalledSkillTarget(path.join(skillsHome, name));
       if (inspected.status === "error") {
         unknown = true;

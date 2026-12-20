@@ -1901,3 +1901,39 @@ test("an unrelated dangling external link does not veto a takeover", async (t) =
   assert.equal(await fs.readlink(linkPath(value, "old")), feedbackDir);
   assert.equal((await readState(value))?.links.old?.key, FEEDBACK_KEY);
 });
+
+test("sees a retained rename fallback that sits under an undesired catalog name", async (t) => {
+  for (const reverse of [false, true]) {
+    const value = await fixture(t);
+    const v1 = await makeSource(value.root, "v1");
+    const feedbackDir = await makeSource(value.root, "fb");
+    const v2 = await makeSource(value.root, "v2");
+    const unused = await makeSource(value.root, "unused");
+    const v3 = path.join(value.root, "v3");
+    const operational = catalogEntry(value, OPERATIONAL_KEY);
+    const b = { key: "example/b", runtimeName: "legacy", source: linkPath(value, "old") };
+    setCatalog(value, [operational, { key: EXTRA_KEY, runtimeName: "old", source: v1 }, b]);
+    value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY, b.key] };
+    await runSync(value);
+
+    const rows: CatalogEntry[] = [
+      { key: EXTRA_KEY, runtimeName: "newA", source: v2 },
+      { ...b, runtimeName: "newB", source: v3 },
+      { key: "example/unused", runtimeName: "legacy", source: unused },
+      { key: FEEDBACK_KEY, runtimeName: "old", source: feedbackDir },
+    ];
+    setCatalog(value, [operational, ...(reverse ? rows.reverse() : rows)]);
+    await runSync(value);
+    const label = `reverse=${reverse}`;
+    assert.equal(await fs.readlink(linkPath(value, "old")), v1, label);
+    assert.equal(
+      await fs.readFile(path.join(linkPath(value, "legacy"), "SKILL.md"), "utf8"),
+      await fs.readFile(path.join(v1, "SKILL.md"), "utf8"),
+      label,
+    );
+
+    await makeSource(value.root, "v3");
+    await runSync(value);
+    assert.equal(await fs.readlink(linkPath(value, "old")), feedbackDir, label);
+  }
+});
