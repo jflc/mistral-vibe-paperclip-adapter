@@ -1614,3 +1614,85 @@ test("keeps a working link when the selected source is the link's own path", asy
   assert.equal((await readState(value))?.links.extra?.source, value.extraSource);
   assert.ok(snapshot.warnings.some((warning) => warning.includes("its own link")));
 });
+
+test("keeps a working link when the new source depends on the link being replaced", async (t) => {
+  for (const form of ["alias", "below", "independent"]) {
+    const value = await fixture(t);
+    await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+    const link = linkPath(value, "extra");
+    await makeSource(value.extraSource, "sub");
+    let source: string;
+    if (form === "alias") {
+      await fs.symlink(value.vibeHome, path.join(value.root, "home-alias"), "dir");
+      source = path.join(value.root, "home-alias", "skills", "extra");
+    } else if (form === "below") {
+      source = path.join(link, "sub");
+    } else {
+      source = path.join(value.root, "extra-alias");
+      await fs.symlink(value.extraSource, source, "dir");
+    }
+    catalogEntry(value, EXTRA_KEY).source = source;
+    value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+
+    const snapshot = await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+
+    if (form === "independent") {
+      assert.equal(await fs.readlink(link), source);
+      assert.equal(snapshot.entries.find((row) => row.key === EXTRA_KEY)?.state, "installed");
+      continue;
+    }
+    assert.equal(await fs.readlink(link), value.extraSource, form);
+    await fs.readFile(path.join(link, "SKILL.md"), "utf8");
+    const record = (await readState(value))?.links.extra;
+    assert.equal(record?.source, value.extraSource);
+    assert.equal(record?.previousSource, undefined);
+    assert.ok(snapshot.warnings.some((warning) => warning.includes("not usable")), form);
+    assert.notEqual(snapshot.entries.find((row) => row.key === EXTRA_KEY)?.state, "installed", form);
+    await runSync(value);
+  }
+});
+
+test("never reports a managed link as installed when it is unusable", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+  await fs.rm(value.extraSource, { recursive: true });
+  for (const snapshot of [await listSkills(value.ctx), await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY])]) {
+    const rows = snapshot.entries.filter((row) => row.key === EXTRA_KEY);
+    assert.ok(rows.length > 0);
+    assert.ok(rows.every((row) => row.state !== "installed"));
+  }
+});
+
+const FEEDBACK_KEY = "paperclipai/paperclip/complain";
+
+test("keeps a rename fallback when a force-desired feedback skill takes the reused name", async (t) => {
+  for (const reverse of [false, true]) {
+    for (const sameSource of [false, true]) {
+      const value = await fixture(t);
+      const v1 = await makeSource(value.root, "v1");
+      const v2 = path.join(value.root, "v2");
+      const operational = catalogEntry(value, OPERATIONAL_KEY);
+      setCatalog(value, [operational, { key: EXTRA_KEY, runtimeName: "old", source: v1 }]);
+      value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+      await runSync(value);
+
+      const renamed: CatalogEntry = { key: EXTRA_KEY, runtimeName: "new", source: v2 };
+      const feedback: CatalogEntry = { key: FEEDBACK_KEY, runtimeName: "old", source: sameSource ? v1 : value.extraSource };
+      setCatalog(value, [operational, ...(reverse ? [renamed, feedback] : [feedback, renamed])]);
+      const logs = await runSync(value);
+
+      const label = `reverse=${reverse} sameSource=${sameSource}`;
+      assert.ok(logs.some((line) => line.includes("keeping the previous link old")), label);
+      assert.equal(await fs.readlink(linkPath(value, "old")), v1, label);
+      assert.equal((await readState(value))?.links.old?.key, EXTRA_KEY, label);
+      await assert.rejects(fs.lstat(linkPath(value, "new")), { code: "ENOENT" });
+
+      // Once the renamed skill can mount, both skills end up at their names in one sync.
+      await makeSource(value.root, "v2");
+      await runSync(value);
+      assert.equal(await fs.readlink(linkPath(value, "new")), v2, label);
+      assert.equal(await fs.readlink(linkPath(value, "old")), feedback.source, label);
+      assert.equal((await readState(value))?.links.old?.key, FEEDBACK_KEY, label);
+    }
+  }
+});

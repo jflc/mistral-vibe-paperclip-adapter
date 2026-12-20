@@ -35,6 +35,8 @@ import {
 const PACKAGE_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 
 const INSTALLED_DETAIL = "Symlinked from Paperclip into Vibe's skills directory.";
+const UNUSABLE_DETAIL = "The Paperclip skill link is installed, but its skill directory is missing or unusable.";
+const UNVERIFIED_DETAIL = "The Paperclip skill link is installed, but its skill directory could not be verified.";
 const MISSING_DETAIL = "The Paperclip skill source is missing or the skill is not installed in Vibe.";
 const EXTERNAL_CONFLICT_DETAIL = "A different user-owned skill occupies this name; Paperclip will not overwrite it.";
 const EXTERNAL_DETAIL = "Installed in Vibe outside Paperclip management.";
@@ -453,9 +455,11 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     }
     // A previous version can stand in for the same key. Other owners are
     // reconciled separately after the mount attempts.
-    if (!entry.mountSource || !(await usableSkillDirectory(entry.mountSource))) {
+    const dependency = entry.mountSource ? await dependsOnLink(entry.mountSource, target) : false;
+    if (!entry.mountSource || dependency !== false || !(await usableSkillDirectory(entry.mountSource))) {
       const outcome = sameKey(mounted.key, entry.key) ? "; the existing link was kept" : "";
-      warnings.push(`Skill ${entry.key} was not updated because the selected source is not usable${outcome}.`);
+      const reason = dependency === false ? "" : dependency === true ? " (it resolves through the link being replaced)" : " (it could not be inspected)";
+      warnings.push(`Skill ${entry.key} was not updated because the selected source is not usable${reason}${outcome}.`);
       return;
     }
     const previousSource = mounted.source;
@@ -517,6 +521,52 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   // Decide its fate after every key has had a chance to mount at its new name.
   const reassigned = new Map<string, { owner: string; source: string; incoming: SkillEntry }>();
   const desiredEntries: PaperclipSkillEntry[] = [];
+  const takeovers: { entry: SkillEntry; target: string }[] = [];
+
+  /** True when the catalog still carries this desired skill but none of its names holds it. */
+  const awaitsMount = async (key: string): Promise<boolean> => {
+    const replacements = mountableEntries(loaded, key);
+    const mounted = await Promise.all(replacements.map((entry) =>
+      isMounted(path.join(skillsHome, entry.runtimeName), entry.key, state.links[entry.runtimeName])));
+    return replacements.length > 0 && !mounted.includes(true);
+  };
+
+  /** A force-desired skill (not chosen, not operational) taking a name an explicit or operational skill holds. */
+  const isFeedbackTakeover = (incoming: SkillEntry, owner: string): boolean =>
+    !isOperationalKey(incoming.key) &&
+    ![...loaded.explicitDesiredKeys].some((chosen) => sameKey(chosen, incoming.key)) &&
+    (isOperationalKey(owner) || [...loaded.explicitDesiredKeys].some((chosen) => sameKey(chosen, owner)));
+
+  /** Mount a desired entry at its name: install, adopt a matching link, repoint an owned one, or leave an occupant alone. */
+  const mountDesired = async (
+    entry: SkillEntry,
+    target: string,
+    inspected: Inspection,
+    record: ManagedSkillLinkRecord | undefined,
+    owner: string | null,
+  ): Promise<void> => {
+    const { runtimeName: name, key } = entry;
+    if (inspected.status !== "present") {
+      await install(entry, target, record);
+      return;
+    }
+    const { live } = inspected;
+    if (entry.mountSource && linksTo(inspected, entry.mountSource)) {
+      // Already correct: upsert the record (adoption of pre-state-file
+      // links, journal clearing after a crash).
+      if (!record || record.key !== key || !samePath(record.source, entry.mountSource) || record.previousSource !== undefined) {
+        await setRecord(name, { key, source: entry.mountSource });
+      }
+    } else if (record && owner !== null && live.targetPath !== null) {
+      // Verified-owned link at a recorded source, including the journal of a
+      // crashed repoint.
+      await repoint(entry, target, { key: owner, source: live.targetPath }, record);
+    } else {
+      // A directory, file or link that is not verifiably ours: never touched.
+      warnOccupied(name, target);
+      if (record) await relinquish(name, record);
+    }
+  };
   for (const entry of entries) {
     const { runtimeName: name, key } = entry;
     if (!SAFE_SKILL_NAME.test(name)) {
@@ -580,25 +630,13 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
 
     if (isDesired) {
       desiredEntries.push(entry);
-      if (!live) {
-        await install(entry, target, record);
+      if (owner && !sameKey(owner, key) && isFeedbackTakeover(entry, owner)) {
+        // Decided after every ordinary mount: the previous owner may still need
+        // this link as its rename fallback.
+        takeovers.push({ entry, target });
         continue;
       }
-      if (entry.mountSource && linksTo(inspected, entry.mountSource)) {
-        // Already correct: upsert the record (adoption of pre-state-file
-        // links, journal clearing after a crash).
-        if (!record || record.key !== key || !samePath(record.source, entry.mountSource) || record.previousSource !== undefined) {
-          await setRecord(name, { key, source: entry.mountSource });
-        }
-      } else if (record && owner !== null && live.targetPath !== null) {
-        // Verified-owned link at a recorded source, including the journal of a
-        // crashed repoint.
-        await repoint(entry, target, { key: owner, source: live.targetPath }, record);
-      } else {
-        // A directory, file or link that is not verifiably ours: never touched.
-        warnOccupied(name, target);
-        if (record) await relinquish(name, record);
-      }
+      await mountDesired(entry, target, inspected, record, owner);
       continue;
     }
 
@@ -628,13 +666,20 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     if (record) await relinquish(name, record);
   }
 
-  /** True when the catalog still carries this desired skill but none of its names holds it. */
-  const awaitsMount = async (key: string): Promise<boolean> => {
-    const replacements = mountableEntries(loaded, key);
-    const mounted = await Promise.all(replacements.map((entry) =>
-      isMounted(path.join(skillsHome, entry.runtimeName), entry.key, state.links[entry.runtimeName])));
-    return replacements.length > 0 && !mounted.includes(true);
-  };
+  // Deferred feedback takeovers, now that every ordinary mount has been tried.
+  // The previous owner keeps the name while it still awaits its own mount and
+  // the link works; otherwise the takeover proceeds with all the usual gates.
+  for (const { entry, target } of takeovers) {
+    const inspected = await inspectInstalledSkillTarget(target);
+    if (inspected.status === "error") {
+      warnings.push(`Could not inspect skill entry ${entry.runtimeName}; leaving it and its record untouched: ${inspected.message}`);
+      continue;
+    }
+    const record = state.links[entry.runtimeName];
+    const owner = inspected.status === "present" ? managedKeyOf(inspected.live, record) : null;
+    if (owner && !sameKey(owner, entry.key) && (await awaitsMount(owner)) && (await skillDirectoryState(target)) !== "unusable") continue;
+    await mountDesired(entry, target, inspected, record, owner);
+  }
 
   // Renames: a desired skill that is mounted under no catalog name keeps its
   // working link under the previous one. Decided before pass 2 prunes, so it
@@ -759,6 +804,32 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
  */
 async function usableSkillDirectory(targetPath: string): Promise<boolean> {
   return (await skillDirectoryState(targetPath)) === "usable";
+}
+
+/**
+ * True when resolving `source` passes through the entry at `target` itself, so
+ * pointing `target` at `source` would make a loop. Compares physical identity
+ * (dev/ino) of every prefix of the source path: lstat follows symlinked
+ * parents but not the last component, so an alias of the skills directory and
+ * a path below the link are both caught, while an unrelated alias of the same
+ * directory is not. Null when the answer cannot be established. This only ever
+ * vetoes a mutation; it never establishes ownership.
+ */
+async function dependsOnLink(source: string, target: string): Promise<boolean | null> {
+  try {
+    const link = await fs.lstat(target, { bigint: true });
+    if (link.ino === 0n) return null;
+    const { root } = path.parse(source);
+    let prefix = root;
+    for (const part of source.slice(root.length).split(path.sep).filter(Boolean)) {
+      prefix = path.join(prefix, part);
+      const stats = await fs.lstat(prefix, { bigint: true });
+      if (stats.ino === link.ino && stats.dev === link.dev) return true;
+    }
+    return false;
+  } catch {
+    return null;
+  }
 }
 
 /** Errors that show a path cannot be used; any other may be transient. */
@@ -954,7 +1025,19 @@ async function snapshot(loaded: LoadedSkills, applyWarnings: string[]): Promise<
     externalDetail: EXTERNAL_DETAIL,
     warnings: [...loaded.warnings, ...applyWarnings],
   });
-  return applyRecordOwnership(base, loaded, installed);
+  return confirmInstalledRows(await applyRecordOwnership(base, loaded, installed), loaded.skillsHome);
+}
+
+/** Never report a link as installed unless its skill directory is confirmed usable. */
+async function confirmInstalledRows(base: AdapterSkillSnapshot, skillsHome: string): Promise<AdapterSkillSnapshot> {
+  const entries = await Promise.all(base.entries.map(async (entry) => {
+    if (entry.state !== "installed" || !entry.runtimeName || !SAFE_SKILL_NAME.test(entry.runtimeName)) return entry;
+    const state = await skillDirectoryState(path.join(skillsHome, entry.runtimeName));
+    if (state === "usable") return entry;
+    const detail = state === "unusable" ? UNUSABLE_DETAIL : UNVERIFIED_DETAIL;
+    return { ...entry, state: "stale" as const, detail };
+  }));
+  return { ...base, entries };
 }
 
 export async function listSkills(ctx: AdapterSkillContext): Promise<AdapterSkillSnapshot> {
