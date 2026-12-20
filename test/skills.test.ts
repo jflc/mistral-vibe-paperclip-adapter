@@ -1718,8 +1718,9 @@ test("keeps a rename fallback when its replacement is built from the name being 
       const label = `${form} reverse=${reverse}`;
       assert.equal(await fs.readlink(old), v1, label);
       assert.equal((await readState(value))?.links.old?.key, EXTRA_KEY, label);
-      const served = await fs.readFile(path.join(linkPath(value, "new"), "SKILL.md"), "utf8").catch(() => "");
-      assert.ok(!served.includes("name: fb"), label);
+      assert.equal(await fs.readlink(linkPath(value, "new")), renamed.source, label);
+      const expected = await fs.readFile(path.join(form === "direct" ? v1 : path.join(v1, "sub"), "SKILL.md"), "utf8");
+      assert.equal(await fs.readFile(path.join(linkPath(value, "new"), "SKILL.md"), "utf8"), expected, label);
 
       // An independent source releases the name to the feedback skill.
       renamed.source = await makeSource(value.root, "v2");
@@ -1735,6 +1736,7 @@ test("never reports a link under an unsafe name as installed", async (t) => {
   const value = await fixture(t);
   const source = path.join(value.root, "unsafe-source");
   await fs.mkdir(source);
+  await fs.writeFile(path.join(source, "SKILL.md"), "---\nname: unsafe\n---\n");
   await fs.mkdir(path.join(value.vibeHome, "skills"), { recursive: true });
   await fs.symlink(source, path.join(value.vibeHome, "skills", "bad name"), "dir");
   setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY), { key: EXTRA_KEY, runtimeName: "bad name", source }]);
@@ -1744,4 +1746,83 @@ test("never reports a link under an unsafe name as installed", async (t) => {
     assert.ok(rows.length > 0);
     assert.ok(rows.every((row) => row.state !== "installed"));
   }
+});
+
+test("vetoes dependent repoints on filesystems that report zero inode numbers", async (t) => {
+  for (const form of ["alias", "below", "independent"]) {
+    await t.test(form, async (st) => {
+      const value = await fixture(st);
+      await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+      const link = linkPath(value, "extra");
+      await makeSource(value.extraSource, "sub");
+      const lstat = fs.lstat.bind(fs) as unknown as (file: string, options?: { bigint?: boolean }) => Promise<Record<string, unknown>>;
+      st.mock.method(fs, "lstat", (async (file: string, options?: { bigint?: boolean }) => {
+        const stats = await lstat(file, options);
+        return file === link && options?.bigint ? Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { ino: 0n }) : stats;
+      }) as typeof fs.lstat);
+      let source: string;
+      if (form === "alias") {
+        await fs.symlink(value.vibeHome, path.join(value.root, "home-alias"), "dir");
+        source = path.join(value.root, "home-alias", "skills", "extra");
+      } else if (form === "below") {
+        source = path.join(link, "sub");
+      } else {
+        source = path.join(value.root, "extra-alias");
+        await fs.symlink(value.extraSource, source, "dir");
+      }
+      catalogEntry(value, EXTRA_KEY).source = source;
+      value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+      await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+      if (form === "independent") {
+        assert.equal(await fs.readlink(link), source);
+        return;
+      }
+      assert.equal(await fs.readlink(link), value.extraSource);
+      assert.equal((await readState(value))?.links.extra?.previousSource, undefined);
+      await runSync(value);
+    });
+  }
+});
+
+test("keeps a working link when another desired skill is mounted through the name being taken over", async (t) => {
+  for (const form of ["direct", "below"]) {
+    const value = await fixture(t);
+    const v1 = await makeSource(value.root, "v1");
+    await makeSource(v1, "sub");
+    const feedbackDir = await makeSource(value.root, "fb");
+    const v2 = await makeSource(value.root, "v2");
+    const operational = catalogEntry(value, OPERATIONAL_KEY);
+    setCatalog(value, [operational, { key: EXTRA_KEY, runtimeName: "old", source: v1 }]);
+    value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+    await runSync(value);
+
+    const old = linkPath(value, "old");
+    const dependent = { key: "example/dependent", runtimeName: "dep", source: form === "direct" ? old : path.join(old, "sub") };
+    setCatalog(value, [
+      operational,
+      { key: EXTRA_KEY, runtimeName: "new", source: v2 },
+      dependent,
+      { key: FEEDBACK_KEY, runtimeName: "old", source: feedbackDir },
+    ]);
+    value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY, dependent.key] };
+    await runSync(value);
+
+    const expected = await fs.readFile(path.join(form === "direct" ? v1 : path.join(v1, "sub"), "SKILL.md"), "utf8");
+    assert.equal(await fs.readFile(path.join(linkPath(value, "dep"), "SKILL.md"), "utf8"), expected, form);
+    assert.equal(await fs.readlink(old), v1, form);
+  }
+});
+
+test("swaps the runtime names of two explicit skills", async (t) => {
+  const value = await fixture(t);
+  const a = await makeSource(value.root, "a");
+  const b = await makeSource(value.root, "b");
+  const operational = catalogEntry(value, OPERATIONAL_KEY);
+  setCatalog(value, [operational, { key: "example/a", runtimeName: "one", source: a }, { key: "example/b", runtimeName: "two", source: b }]);
+  value.config.paperclipSkillSync = { desiredSkills: ["example/a", "example/b"] };
+  await runSync(value);
+  setCatalog(value, [operational, { key: "example/a", runtimeName: "two", source: a }, { key: "example/b", runtimeName: "one", source: b }]);
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "two")), a);
+  assert.equal(await fs.readlink(linkPath(value, "one")), b);
 });

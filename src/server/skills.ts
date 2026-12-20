@@ -533,15 +533,27 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     return replacements.length > 0 && !mounted.includes(true);
   };
 
-  /** True when a mounted replacement of this owner is built on `target`, or cannot be shown to be independent of it. */
-  const replacementDependsOn = async (owner: string, target: string): Promise<boolean> => {
-    for (const replacement of mountableEntries(loaded, owner)) {
-      const inspected = await inspectInstalledSkillTarget(path.join(skillsHome, replacement.runtimeName));
-      if (inspected.status === "error") return true;
+  /**
+   * Whether any other desired skill's mounted link is built on `target`
+   * ("depends"), or could not be shown independent of it ("unknown"). The
+   * previous owner's replacement is one such link, but so is any unrelated
+   * skill whose source sits under the name about to change hands.
+   */
+  const dependentMount = async (target: string, ownName: string): Promise<"depends" | "unknown" | null> => {
+    let unknown = false;
+    for (const other of loaded.entries) {
+      if (!desired.has(other.key) || !SAFE_SKILL_NAME.test(other.runtimeName) || other.runtimeName === ownName) continue;
+      const inspected = await inspectInstalledSkillTarget(path.join(skillsHome, other.runtimeName));
+      if (inspected.status === "error") {
+        unknown = true;
+        continue;
+      }
       if (inspected.status !== "present" || inspected.live.kind !== "symlink" || !inspected.live.targetPath) continue;
-      if ((await dependsOnLink(inspected.live.targetPath, target)) !== false) return true;
+      const result = await dependsOnLink(inspected.live.targetPath, target);
+      if (result === true) return "depends";
+      if (result === null) unknown = true;
     }
-    return false;
+    return unknown ? "unknown" : null;
   };
 
   /** A force-desired skill (not chosen, not operational) taking a name an explicit or operational skill holds. */
@@ -693,8 +705,10 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     const owner = inspected.status === "present" ? managedKeyOf(inspected.live, record) : null;
     if (owner && !sameKey(owner, entry.key)) {
       if ((await awaitsMount(owner)) && (await skillDirectoryState(target)) !== "unusable") continue;
-      if (await replacementDependsOn(owner, target)) {
-        warnings.push(`Skill ${entry.key} was not mounted at ${entry.runtimeName}: the mounted replacement for skill ${owner} depends on that link.`);
+      const dependent = await dependentMount(target, entry.runtimeName);
+      if (dependent) {
+        const reason = dependent === "depends" ? "another desired skill's mount is built on that link" : "it could not be verified that no desired skill's mount is built on that link";
+        warnings.push(`Skill ${entry.key} was not mounted at ${entry.runtimeName}: ${reason}.`);
         protectedNames.add(entry.runtimeName);
         continue;
       }
@@ -838,17 +852,29 @@ async function usableSkillDirectory(targetPath: string): Promise<boolean> {
  * prefixes of `source`, not every hop of a symlink chain the final component
  * may lead into.
  */
+/** The directory entry at `entryPath` with its parents resolved but its own name left unfollowed. */
+async function canonicalEntry(entryPath: string): Promise<string> {
+  const resolved = path.join(await fs.realpath(path.dirname(entryPath)), path.basename(entryPath));
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 async function dependsOnLink(source: string, target: string): Promise<boolean | null> {
   try {
     const link = await fs.lstat(target, { bigint: true });
-    // Filesystems without stable inode numbers fall back to the lexical guard.
-    if (link.ino === 0n) return false;
+    // Without stable inode numbers, identity is the canonical parent plus the
+    // un-followed final name, which still sees through aliased parents.
+    const hasIdentity = link.ino !== 0n;
+    const canonicalTarget = hasIdentity ? "" : await canonicalEntry(target);
     const { root } = path.parse(source);
     let prefix = root;
     for (const part of source.slice(root.length).split(path.sep).filter(Boolean)) {
       prefix = path.join(prefix, part);
-      const stats = await fs.lstat(prefix, { bigint: true });
-      if (stats.ino === link.ino && stats.dev === link.dev) return true;
+      if (hasIdentity) {
+        const stats = await fs.lstat(prefix, { bigint: true });
+        if (stats.ino === link.ino && stats.dev === link.dev) return true;
+      } else if ((await canonicalEntry(prefix)) === canonicalTarget) {
+        return true;
+      }
     }
     return false;
   } catch {
