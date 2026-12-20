@@ -56,6 +56,8 @@ interface ApplyResult {
   warnings: string[];
   /** Desired keys left unmounted by a failed install or repoint, in catalog order. */
   mountFailedKeys: string[];
+  /** The failed keys whose install was deferred because tracking is disabled. */
+  trackingDeferredKeys: ReadonlySet<string>;
 }
 
 interface LoadedSkills {
@@ -94,6 +96,10 @@ type Inspection =
 /** Key comparison normalization shared by operational detection and unsafe-key ambiguity checks. */
 function normalizedKey(key: string): string {
   return key.trim().toLowerCase();
+}
+
+function sameKey(a: string, b: string): boolean {
+  return normalizedKey(a) === normalizedKey(b);
 }
 
 /** The operational skill key, compared the way the desired-skill resolver compares it. */
@@ -145,6 +151,20 @@ function isOwnedLink(live: LiveTarget, record: ManagedSkillLinkRecord | undefine
 
 function linksTo(inspection: Inspection, source: string): boolean {
   return inspection.status === "present" && inspection.live.kind === "symlink" && samePath(inspection.live.targetPath, source);
+}
+
+/** The key a link was mounted for, or null when the record does not vouch for the link. */
+function managedKeyOf(live: LiveTarget, record: ManagedSkillLinkRecord | undefined): string | null {
+  if (!record || live.kind !== "symlink" || !matchesRecord(live.targetPath, record)) return null;
+  return linksTo({ status: "present", live }, record.source) ? record.key : record.previousKey ?? record.key;
+}
+
+/** True when the entry at linkPath is our link for this key and resolves to a usable skill. */
+async function isMounted(linkPath: string, key: string, record: ManagedSkillLinkRecord | undefined): Promise<boolean> {
+  const inspected = await inspectLiveTarget(linkPath);
+  if (inspected.status !== "present") return false;
+  const owner = managedKeyOf(inspected.live, record);
+  return owner !== null && sameKey(owner, key) && usableSkillDirectory(linkPath);
 }
 
 async function loadSkills(configValue: Record<string, unknown>, config: VibeAdapterConfig, scope: SkillSyncScope): Promise<LoadedSkills> {
@@ -231,6 +251,7 @@ async function loadSkills(configValue: Record<string, unknown>, config: VibeAdap
 async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   const warnings: string[] = [];
   const mountFailedKeys: string[] = [];
+  const trackingDeferredKeys = new Set<string>();
   const { skillsHome, entries, desiredKeys: desired, links, cleanupDisabledReason } = loaded;
   const state = links.state;
   let dirty = false;
@@ -328,7 +349,10 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       warnings.push(warning);
       mountFailedKeys.push(key);
     };
-    if (!links.enabled) return fail(`Skill ${key} was not mounted because ownership tracking is disabled; no untracked link was created.`);
+    if (!links.enabled) {
+      trackingDeferredKeys.add(key);
+      return fail(`Skill ${key} was not mounted because ownership tracking is disabled; no untracked link was created.`);
+    }
     if (!(await usableSkillDirectory(entry.source))) return fail(`Skill ${key} was not mounted because the selected source is not usable.`);
     if (!(await setRecord(name, { key, source: entry.source }))) {
       await setRecord(name, record);
@@ -349,6 +373,24 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   };
 
   /**
+   * A desired skill whose name holds one of our links is only mounted if that
+   * link is for this skill and usable. An entry that is not ours stays a
+   * warn-only conflict, and the operational skill has its own check.
+   */
+  const requireMounted = async (entry: PaperclipSkillEntry, target: string): Promise<void> => {
+    const { key, runtimeName: name } = entry;
+    if (isOperationalKey(key)) return;
+    const inspected = await inspectLiveTarget(target);
+    if (inspected.status !== "present") return;
+    const owner = managedKeyOf(inspected.live, state.links[name]);
+    if (owner === null) return;
+    if (!sameKey(owner, key)) warnings.push(`Skill ${key} is not mounted: the managed link ${name} still belongs to skill ${owner}.`);
+    else if (!(await usableSkillDirectory(target))) warnings.push(`Skill ${key} is linked at ${name} but its source is not usable.`);
+    else return;
+    mountFailedKeys.push(key);
+  };
+
+  /**
    * Repoint a verified-owned link to a new source. Journal-first: the record
    * carries both the new source and the on-disk previous source until the swap
    * is verified, so a crash on either side still verifies against a known
@@ -357,13 +399,13 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
    * during which an external actor may replace the entry). Failures keep or
    * revert the record — ownership evidence is never deleted here.
    */
-  const repoint = async (entry: PaperclipSkillEntry, target: string, live: LiveTarget, record: ManagedSkillLinkRecord): Promise<void> => {
+  const repoint = async (entry: PaperclipSkillEntry, target: string, mounted: { key: string; source: string }, record: ManagedSkillLinkRecord): Promise<void> => {
     const name = entry.runtimeName;
     if (cleanupDisabledReason) {
       warnings.push(`Skill ${entry.key} was not updated because cleanup is disabled for this sync (${cleanupDisabledReason}); the existing link was kept.`);
       return;
     }
-    if (hasUnsafeKey(loaded, entry.key, record.key)) {
+    if (hasUnsafeKey(loaded, entry.key, record.key, mounted.key)) {
       warnings.push(`Skill ${entry.key} was not updated because an unsafe catalog entry shares its key; the existing link was kept.`);
       return;
     }
@@ -373,10 +415,12 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       warnings.push(`Skill ${entry.key} was not updated because the selected source is not usable; the existing link was kept.`);
       return;
     }
-    const previousSource = live.targetPath;
+    const previousSource = mounted.source;
     /** Record what is still on disk: the old source, under the old key. */
-    const revert = () => setRecord(name, { key: record.key, source: previousSource });
-    if (!(await setRecord(name, { key: entry.key, source: entry.source, previousSource }))) {
+    const revert = () => setRecord(name, { key: mounted.key, source: previousSource });
+    const journal: ManagedSkillLinkRecord = { key: entry.key, source: entry.source, previousSource };
+    if (mounted.key !== entry.key) journal.previousKey = mounted.key;
+    if (!(await setRecord(name, journal))) {
       await setRecord(name, record);
       warnings.push(`Skill ${entry.key} could not be updated because its ownership record could not be saved; the existing link was kept.`);
       return;
@@ -481,21 +525,26 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     if (isDesired) {
       if (!live) {
         await install(entry, target, record);
-      } else if (linksTo(inspected, entry.source)) {
+        continue;
+      }
+      const owner = managedKeyOf(live, record);
+      if (linksTo(inspected, entry.source)) {
         // Already correct: upsert the record (adoption of pre-state-file
         // links, journal clearing after a crash).
         if (!record || record.key !== key || record.source !== entry.source || record.previousSource !== undefined) {
           await setRecord(name, { key, source: entry.source });
         }
-      } else if (live.kind === "symlink" && record && matchesRecord(live.targetPath, record)) {
+      } else if (record && owner !== null && live.targetPath !== null) {
         // Verified-owned link at a recorded source, including the journal of a
         // crashed repoint.
-        await repoint(entry, target, live, record);
+        await repoint(entry, target, { key: owner, source: live.targetPath }, record);
       } else {
         // A directory, file or link that is not verifiably ours: never touched.
         warnOccupied(name, target);
         if (record) await relinquish(name, record);
+        continue;
       }
+      await requireMounted(entry, target);
       continue;
     }
 
@@ -569,7 +618,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     }
   }
 
-  return { warnings, mountFailedKeys };
+  return { warnings, mountFailedKeys, trackingDeferredKeys };
 }
 
 /**
@@ -604,7 +653,7 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
   // the operational skill has its own check below.
   const failedKey = applied.mountFailedKeys.find((key) => loaded.explicitDesiredKeys.has(key));
   if (failedKey !== undefined) {
-    const cause = loaded.links.enabled ? "" : TRACKING_DISABLED_CAUSE;
+    const cause = applied.trackingDeferredKeys.has(failedKey) ? TRACKING_DISABLED_CAUSE : "";
     return new SkillMountError(`Paperclip skill ${failedKey} could not be mounted${cause}; refusing to start the run without it.`);
   }
   // A desired entry that lost runtime-name dedup to a different key has no
@@ -625,7 +674,9 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
   }
   const live = inspected.status === "present" ? inspected.live : null;
   if (live?.kind === "symlink") {
-    if (await usableSkillDirectory(live.targetPath)) {
+    // Our own link for another skill is not the operational skill.
+    const owner = managedKeyOf(live, loaded.links.state.links[operational.runtimeName]);
+    if ((owner === null || isOperationalKey(owner)) && (await usableSkillDirectory(live.targetPath))) {
       if (!samePath(live.targetPath, operational.source)) {
         warnings.push(`Operational skill ${operational.key} is mounted from a source different from the catalog selection; running with the mounted version.`);
       }

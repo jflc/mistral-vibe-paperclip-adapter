@@ -1103,6 +1103,66 @@ test("operational failure names the tracking-disabled cause when no link exists"
   await assert.rejects(fs.lstat(linkPath(value, "paperclip")));
 });
 
+test("fails the run when an installed explicit skill loses its source", async (t) => {
+  for (const lost of ["", "SKILL.md"]) {
+    const value = await fixture(t);
+    value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+    await runSync(value);
+    await fs.rm(path.join(value.extraSource, lost), { recursive: true });
+    await assert.rejects(runSync(value), SkillMountError);
+    assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  }
+});
+
+test("only warns when an installed feedback skill loses its source", async (t) => {
+  const value = await fixture(t);
+  const key = "paperclipai/paperclip/complain";
+  setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY), { key, runtimeName: "complain", source: value.extraSource }]);
+  await runSync(value);
+  await fs.rm(value.extraSource, { recursive: true });
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.includes("its source is not usable")));
+});
+
+test("runs on a usable older link after a refused update and fails once it is unusable", async (t) => {
+  const value = await fixture(t);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await runSync(value);
+  catalogEntry(value, EXTRA_KEY).source = path.join(value.root, "never-created");
+  await runSync(value);
+  await fs.rm(value.extraSource, { recursive: true });
+  await assert.rejects(runSync(value), SkillMountError);
+});
+
+test("fails the run when the chosen skill's name still links another skill", async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [{ key: "example/b", runtimeName: "shared", source: value.extraSource }]);
+  await syncSkills(value.ctx, ["example/b"]);
+  const missing = path.join(value.root, "never-created");
+  setCatalog(value, [{ key: "example/a", runtimeName: "shared", source: missing }]);
+  value.config.paperclipSkillSync = { desiredSkills: ["example/a"] };
+  const logs: string[] = [];
+  await assert.rejects(runSync(value, SCOPE, logs), SkillMountError);
+  assert.ok(logs.some((chunk) => chunk.includes("still belongs to skill example/b")));
+});
+
+test("attributes a journaled cross-key link to the skill it was mounted for", async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [{ key: "example/b", runtimeName: "shared", source: value.extraSource }]);
+  await syncSkills(value.ctx, ["example/b"]);
+  // A crash between journaling the repoint to example/a and the disk swap.
+  const state = await readState(value);
+  assert.ok(state);
+  const missing = path.join(value.root, "never-created");
+  state.links.shared = { key: "example/a", source: missing, previousSource: value.extraSource, previousKey: "example/b" };
+  await writeState(value, state);
+  setCatalog(value, [{ key: "example/a", runtimeName: "shared", source: missing }]);
+  value.config.paperclipSkillSync = { desiredSkills: ["example/a"] };
+  const logs: string[] = [];
+  await assert.rejects(runSync(value, SCOPE, logs), SkillMountError);
+  assert.ok(logs.some((chunk) => chunk.includes("still belongs to skill example/b")));
+});
+
 test("does not fail the run when a repoint cannot be verified", async (t) => {
   const value = await fixture(t);
   value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
@@ -1140,3 +1200,14 @@ test("disables tracking for a dangling state symlink without replacing it", asyn
   await assert.rejects(fs.lstat(linkPath(value, "extra")));
 });
 
+test("does not blame disabled tracking for an installed skill with an unusable source", async (t) => {
+  const value = await fixture(t);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await runSync(value);
+  await writeCorruptState(value);
+  await fs.rm(value.extraSource, { recursive: true });
+  await assert.rejects(
+    runSync(value),
+    (error: unknown) => error instanceof SkillMountError && !error.message.includes("tracking is disabled"),
+  );
+});

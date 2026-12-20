@@ -38,6 +38,11 @@ export interface ManagedSkillLinkRecord {
    * either side of the mutation still verifies against a known source.
    */
   previousSource?: string;
+  /**
+   * Journal field: the key of the link at previousSource, when the repoint
+   * moves this runtime name to a different skill.
+   */
+  previousKey?: string;
 }
 
 export interface SkillLinksState {
@@ -181,6 +186,11 @@ export async function loadSkillLinksState(vibeHome: string, scope: SkillSyncScop
       const previousSource = normalizeStoredSource(fields.previousSource);
       if (previousSource) link.previousSource = previousSource;
       else warnings.push(`Skill link state record for "${name}" had an invalid previous source; the field was dropped.`);
+    }
+    if (fields.previousKey !== undefined) {
+      const previousKey = typeof fields.previousKey === "string" ? fields.previousKey.trim() : "";
+      if (previousKey && link.previousSource) link.previousKey = previousKey;
+      else warnings.push(`Skill link state record for "${name}" had an invalid previous key; the field was dropped.`);
     }
     state.links[name] = link;
   }
