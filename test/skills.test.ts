@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import type { AdapterSkillContext } from "@paperclipai/adapter-utils";
 import { listSkills, syncSkills, syncSkillsForRun, SkillMountError } from "../src/server/skills.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
-import { skillLinksStatePath, type SkillLinksState, type SkillSyncScope } from "../src/server/skill-state.js";
+import { scopeEncoding, skillLinksStatePath, type SkillLinksState, type SkillSyncScope } from "../src/server/skill-state.js";
 import { type } from "../src/metadata.js";
 
 const OPERATIONAL_KEY = "paperclipai/paperclip/paperclip";
@@ -102,9 +102,33 @@ async function writeState(value: Fixture, state: SkillLinksState, scope: SkillSy
   await fs.writeFile(filePath, JSON.stringify(state), "utf8");
 }
 
-/** Run-path sync with captured stderr warnings. */
-async function runSync(value: Fixture, scope: SkillSyncScope = SCOPE): Promise<string[]> {
-  const logs: string[] = [];
+const CORRUPT_STATE = "not json{";
+
+/** A critical section that records how many copies of itself overlapped. */
+function overlapProbe(): { section: () => Promise<void>; max: () => number; reset: () => void } {
+  let active = 0;
+  let maxActive = 0;
+  return {
+    async section() {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      active -= 1;
+    },
+    max: () => maxActive,
+    reset: () => {
+      maxActive = 0;
+    },
+  };
+}
+
+async function writeCorruptState(value: Fixture): Promise<void> {
+  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
+  await fs.writeFile(statePath(value), CORRUPT_STATE, "utf8");
+}
+
+/** Run-path sync capturing stderr warnings; pass `logs` to read them after a rejection. */
+async function runSync(value: Fixture, scope: SkillSyncScope = SCOPE, logs: string[] = []): Promise<string[]> {
   await syncSkillsForRun(value.config, async (stream, chunk) => {
     if (stream === "stderr") logs.push(chunk);
   }, scope);
@@ -249,7 +273,7 @@ test("completes a pending journaled repoint after a crash", async (t) => {
   await fs.symlink(value.extraSource, linkPath(value, "extra"));
   await writeState(value, {
     version: 1,
-    scope: JSON.stringify([SCOPE.companyId, SCOPE.agentId]),
+    scope: scopeEncoding(SCOPE),
     links: { extra: { key: EXTRA_KEY, source: updated, previousSource: value.extraSource } },
   });
   catalogEntry(value, EXTRA_KEY).source = updated;
@@ -367,12 +391,12 @@ test("preserves a managed link the user repointed elsewhere", async (t) => {
 test("disables tracking on a corrupt state file without overwriting it", async (t) => {
   const value = await fixture(t);
   await syncSkills(value.ctx, [EXTRA_KEY]);
-  await fs.writeFile(statePath(value), "not json{", "utf8");
+  await writeCorruptState(value);
   const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
   // Fail-closed: tracking is disabled, the corrupt file is never overwritten,
   // and the link is still handled via exact-match inference.
   assert.ok(snapshot.warnings.some((warning) => warning.includes("corrupt")));
-  assert.equal(await fs.readFile(statePath(value), "utf8"), "not json{");
+  assert.equal(await fs.readFile(statePath(value), "utf8"), CORRUPT_STATE);
   assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
   const entry = snapshot.entries.find((candidate) => candidate.key === EXTRA_KEY);
   assert.equal(entry?.state, "installed");
@@ -415,9 +439,7 @@ test("serializes concurrent UI and run-path syncs", async (t) => {
   const logs: string[] = [];
   await Promise.all([
     syncSkills(value.ctx, [EXTRA_KEY]),
-    syncSkillsForRun(value.config, async (stream, chunk) => {
-      if (stream === "stderr") logs.push(chunk);
-    }, SCOPE),
+    runSync(value, SCOPE, logs),
   ]);
   assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
   assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
@@ -526,9 +548,7 @@ test("fails the run path when ownership state cannot be saved before mount", { s
   try {
     const logs: string[] = [];
     await assert.rejects(
-      syncSkillsForRun(value.config, async (stream, chunk) => {
-        if (stream === "stderr") logs.push(chunk);
-      }, SCOPE),
+      runSync(value, SCOPE, logs),
       (error: unknown) => error instanceof SkillMountError && error.message.includes(EXTRA_KEY),
     );
     await assert.rejects(fs.lstat(linkPath(value, "extra")));
@@ -605,9 +625,7 @@ test("fails the run path when a desired skill cannot be mounted", { skip: WIN32 
   try {
     const logs: string[] = [];
     await assert.rejects(
-      syncSkillsForRun(value.config, async (stream, chunk) => {
-        if (stream === "stderr") logs.push(chunk);
-      }, SCOPE),
+      runSync(value, SCOPE, logs),
       (error: unknown) => error instanceof SkillMountError && error.message.includes(EXTRA_KEY),
     );
     assert.ok(logs.some((chunk) => chunk.includes("could not be mounted")));
@@ -633,9 +651,7 @@ test("fails the run path when the operational skill is conflicted", async (t) =>
   await fs.mkdir(linkPath(value, "paperclip"), { recursive: true });
   const logs: string[] = [];
   await assert.rejects(
-    syncSkillsForRun(value.config, async (stream, chunk) => {
-      if (stream === "stderr") logs.push(chunk);
-    }, SCOPE),
+    runSync(value, SCOPE, logs),
     (error: unknown) => error instanceof SkillMountError && error.message.includes(OPERATIONAL_KEY),
   );
   assert.ok(logs.some((chunk) => chunk.includes("a different entry already exists")));
@@ -719,9 +735,7 @@ test("detects the operational skill by normalized key, not exact case", async (t
   await fs.mkdir(linkPath(value, "paperclip"), { recursive: true });
   const logs: string[] = [];
   await assert.rejects(
-    syncSkillsForRun(value.config, async (stream, chunk) => {
-      if (stream === "stderr") logs.push(chunk);
-    }, SCOPE),
+    runSync(value, SCOPE, logs),
     (error: unknown) => error instanceof SkillMountError,
   );
 });
@@ -741,9 +755,7 @@ test("keeps the last-known operational link when its source is marked missing", 
   await fs.rm(value.operationalSource, { recursive: true, force: true });
   const logs: string[] = [];
   await assert.rejects(
-    syncSkillsForRun(value.config, async (stream, chunk) => {
-      if (stream === "stderr") logs.push(chunk);
-    }, SCOPE),
+    runSync(value, SCOPE, logs),
     (error: unknown) => error instanceof SkillMountError,
   );
 });
@@ -766,26 +778,19 @@ test("preserves a user symlink chain that merely resolves to a recorded source",
 });
 
 test("the mutex serializes one home and parallelizes distinct homes", async () => {
-  let active = 0;
-  let maxActive = 0;
-  const section = async (): Promise<void> => {
-    active += 1;
-    maxActive = Math.max(maxActive, active);
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    active -= 1;
-  };
+  const { section, max, reset } = overlapProbe();
   await Promise.all([
     withSkillSyncLock("/tmp/mutex-test-home-a", section),
     withSkillSyncLock("/tmp/mutex-test-home-a", section),
     withSkillSyncLock("/tmp/mutex-test-home-a", section),
   ]);
-  assert.equal(maxActive, 1);
-  maxActive = 0;
+  assert.equal(max(), 1);
+  reset();
   await Promise.all([
     withSkillSyncLock("/tmp/mutex-test-home-a", section),
     withSkillSyncLock("/tmp/mutex-test-home-b", section),
   ]);
-  assert.equal(maxActive, 2);
+  assert.equal(max(), 2);
 });
 
 test("prunes stale links even when the catalog contains an unrelated unsafe runtime name", async (t) => {
@@ -853,8 +858,7 @@ test("keeps a usable older operational link when the new source has vanished", a
   const value = await fixture(t);
   setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY)]);
   await syncSkills(value.ctx, [OPERATIONAL_KEY]);
-  const v2 = path.join(value.root, "operational-v2");
-  await makeSource(value.root, "operational-v2");
+  const v2 = await makeSource(value.root, "operational-v2");
   catalogEntry(value, OPERATIONAL_KEY).source = v2;
   // The selected v2 source vanishes without the host flagging it missing.
   await fs.rm(v2, { recursive: true, force: true });
@@ -899,19 +903,12 @@ test("the mutex shares one lock across aliased parents of a missing home", async
     // The home itself does not exist yet under either spelling.
     const viaAlias = path.join(aliasParent, "newhome");
     const viaReal = path.join(realParent, "newhome");
-    let active = 0;
-    let maxActive = 0;
-    const section = async (): Promise<void> => {
-      active += 1;
-      maxActive = Math.max(maxActive, active);
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      active -= 1;
-    };
+    const { section, max } = overlapProbe();
     await Promise.all([
       withSkillSyncLock(viaAlias, section),
       withSkillSyncLock(viaReal, section),
     ]);
-    assert.equal(maxActive, 1);
+    assert.equal(max(), 1);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -962,20 +959,19 @@ test("defers install when the selected source is not usable", async (t) => {
   // The run path fails fast for the desired skill.
   value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
   await assert.rejects(
-    syncSkillsForRun(value.config, async () => {}, SCOPE),
+    runSync(value),
     (error: unknown) => error instanceof SkillMountError && error.message.includes(EXTRA_KEY),
   );
 });
 
 test("defers new installs while the state file is corrupt", async (t) => {
   const value = await fixture(t);
-  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
-  await fs.writeFile(statePath(value), "not json{", "utf8");
+  await writeCorruptState(value);
   const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
   await assert.rejects(fs.lstat(linkPath(value, "extra")));
   assert.ok(snapshot.warnings.some((warning) => warning.includes("corrupt")));
   assert.ok(snapshot.warnings.some((warning) => warning.includes("tracking is disabled")));
-  assert.equal(await fs.readFile(statePath(value), "utf8"), "not json{");
+  assert.equal(await fs.readFile(statePath(value), "utf8"), CORRUPT_STATE);
 });
 
 test("fails the run when a desired entry loses dedup to a different key", async (t) => {
@@ -989,9 +985,7 @@ test("fails the run when a desired entry loses dedup to a different key", async 
   value.config.paperclipSkillSync = { desiredSkills: ["example/a", "example/b"] };
   const logs: string[] = [];
   await assert.rejects(
-    syncSkillsForRun(value.config, async (stream, chunk) => {
-      if (stream === "stderr") logs.push(chunk);
-    }, SCOPE),
+    runSync(value, SCOPE, logs),
     (error: unknown) => error instanceof SkillMountError && error.message.includes("example/b") && error.message.includes("duplicates"),
   );
   // The winner is still mounted; only the dropped desired key fails the run.
@@ -1029,22 +1023,21 @@ test("force-desired feedback skills warn instead of failing the run", async (t) 
   assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
   await assert.rejects(fs.lstat(linkPath(value, "complain")));
   assert.ok(logs.some((chunk) => chunk.includes("selected source is not usable")));
-  // Explicitly choosing the same broken skill still fails the run (OQ1).
+  // Explicitly choosing the same broken skill still fails the run.
   value.config.paperclipSkillSync = { desiredSkills: [complainKey] };
   await assert.rejects(
-    syncSkillsForRun(value.config, async () => {}, SCOPE),
+    runSync(value),
     (error: unknown) => error instanceof SkillMountError && error.message.includes(complainKey),
   );
 });
 
 test("names the tracking-disabled cause when a new explicit skill cannot be mounted", async (t) => {
   const value = await fixture(t);
-  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
-  await fs.writeFile(statePath(value), "not json{", "utf8");
+  await writeCorruptState(value);
   setCatalog(value, [catalogEntry(value, EXTRA_KEY)]);
   value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
   await assert.rejects(
-    syncSkillsForRun(value.config, async () => {}, SCOPE),
+    runSync(value),
     (error: unknown) =>
       error instanceof SkillMountError &&
       error.message.includes(EXTRA_KEY) &&
@@ -1052,7 +1045,7 @@ test("names the tracking-disabled cause when a new explicit skill cannot be moun
   );
   await assert.rejects(fs.lstat(linkPath(value, "extra")));
   // Fail-closed: the corrupt file is still never overwritten.
-  assert.equal(await fs.readFile(statePath(value), "utf8"), "not json{");
+  assert.equal(await fs.readFile(statePath(value), "utf8"), CORRUPT_STATE);
 });
 
 test("cleanup-disabled warnings name the actual cause", async (t) => {
@@ -1060,8 +1053,7 @@ test("cleanup-disabled warnings name the actual cause", async (t) => {
   await syncSkills(value.ctx, [EXTRA_KEY]);
   // Corrupt the state file: tracking is disabled while the catalog stays
   // authoritative, so warnings must not blame the catalog.
-  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
-  await fs.writeFile(statePath(value), "not json{", "utf8");
+  await writeCorruptState(value);
   // Deselect the skill: the entry stays in the catalog but is not desired.
   // The live link exact-matches the catalog source, so cleanup would run
   // but for disabled tracking.
@@ -1097,13 +1089,12 @@ test("dedupe prefers an explicitly chosen skill over a forced one in either orde
 
 test("operational failure names the tracking-disabled cause when no link exists", async (t) => {
   const value = await fixture(t);
-  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
-  await fs.writeFile(statePath(value), "not json{", "utf8");
+  await writeCorruptState(value);
   setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY)]);
   // No explicit preference: the operational skill is force-desired and its
   // install is deferred (tracking disabled), so the run fails — with the cause.
   await assert.rejects(
-    syncSkillsForRun(value.config, async () => {}, SCOPE),
+    runSync(value),
     (error: unknown) =>
       error instanceof SkillMountError &&
       error.message.includes(OPERATIONAL_KEY) &&

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { asRecord } from "./parse.js";
 
 /**
  * Persistent ownership state for Paperclip-managed skill symlinks.
@@ -54,11 +55,11 @@ export interface LoadedSkillLinksState {
   warnings: string[];
 }
 
-function errorMessage(error: unknown): string {
+export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function scopeEncoding(scope: SkillSyncScope): string {
+export function scopeEncoding(scope: SkillSyncScope): string {
   return JSON.stringify([scope.companyId, scope.agentId]);
 }
 
@@ -115,16 +116,13 @@ function normalizeStoredSource(value: unknown): string | null {
 
 export async function loadSkillLinksState(vibeHome: string, scope: SkillSyncScope): Promise<LoadedSkillLinksState> {
   const warnings: string[] = [];
-  const scopeError = validateScope(scope);
-  if (scopeError) {
-    warnings.push(`Skill link tracking is disabled: ${scopeError}.`);
-    return { state: emptyState(scope), statePath: null, enabled: false, warnings };
-  }
-  const statePath = skillLinksStatePath(vibeHome, scope);
   const disabled = (warning: string): LoadedSkillLinksState => {
     warnings.push(warning);
     return { state: emptyState(scope), statePath: null, enabled: false, warnings };
   };
+  const scopeError = validateScope(scope);
+  if (scopeError) return disabled(`Skill link tracking is disabled: ${scopeError}.`);
+  const statePath = skillLinksStatePath(vibeHome, scope);
 
   let raw: string;
   try {
@@ -142,40 +140,41 @@ export async function loadSkillLinksState(vibeHome: string, scope: SkillSyncScop
   } catch {
     return disabled("Skill link tracking is disabled because the state file is corrupt; remove or fix it to re-enable tracking. The file will not be overwritten.");
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  const file = asRecord(parsed);
+  if (!file) {
     return disabled("Skill link tracking is disabled because the state file has an unsupported shape; it will not be overwritten.");
   }
-  const file = parsed as Record<string, unknown>;
   if (file.version !== STATE_VERSION) {
     return disabled("Skill link tracking is disabled because the state file version is unsupported; it will not be overwritten.");
   }
   if (file.scope !== scopeEncoding(scope)) {
     return disabled("Skill link tracking is disabled because the state file belongs to a different agent scope; it will not be overwritten.");
   }
-  if (typeof file.links !== "object" || file.links === null || Array.isArray(file.links)) {
+  const links = asRecord(file.links);
+  if (!links) {
     return disabled("Skill link tracking is disabled because the state file has an unsupported shape; it will not be overwritten.");
   }
 
   const state = emptyState(scope);
-  for (const [name, value] of Object.entries(file.links as Record<string, unknown>)) {
+  for (const [name, value] of Object.entries(links)) {
     if (!SAFE_SKILL_NAME.test(name)) {
       warnings.push(`Skill link state record for "${name}" was ignored because its runtime name is unsafe.`);
       continue;
     }
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    const fields = asRecord(value);
+    if (!fields) {
       warnings.push(`Skill link state record for "${name}" was ignored because it is invalid.`);
       continue;
     }
-    const raw3 = value as Record<string, unknown>;
-    const source = normalizeStoredSource(raw3.source);
-    const key = typeof raw3.key === "string" ? raw3.key.trim() : "";
+    const source = normalizeStoredSource(fields.source);
+    const key = typeof fields.key === "string" ? fields.key.trim() : "";
     if (!source || !key) {
       warnings.push(`Skill link state record for "${name}" was ignored because it is invalid.`);
       continue;
     }
     const link: ManagedSkillLinkRecord = { key, source };
-    if (raw3.previousSource !== undefined) {
-      const previousSource = normalizeStoredSource(raw3.previousSource);
+    if (fields.previousSource !== undefined) {
+      const previousSource = normalizeStoredSource(fields.previousSource);
       if (previousSource) link.previousSource = previousSource;
       else warnings.push(`Skill link state record for "${name}" had an invalid previous source; the field was dropped.`);
     }
