@@ -1154,6 +1154,8 @@ test("fails the run when the chosen skill's name still links another skill", asy
   const logs: string[] = [];
   await assert.rejects(runSync(value, SCOPE, logs), SkillMountError);
   assert.ok(logs.some((chunk) => chunk.includes("still belongs to skill example/b")));
+  await assert.rejects(fs.lstat(linkPath(value, "shared")), { code: "ENOENT" });
+  assert.equal((await readState(value))?.links.shared, undefined);
 });
 
 test("attributes a journaled cross-key link to the skill it was mounted for", async (t) => {
@@ -1171,6 +1173,8 @@ test("attributes a journaled cross-key link to the skill it was mounted for", as
   const logs: string[] = [];
   await assert.rejects(runSync(value, SCOPE, logs), SkillMountError);
   assert.ok(logs.some((chunk) => chunk.includes("still belongs to skill example/b")));
+  await assert.rejects(fs.lstat(linkPath(value, "shared")), { code: "ENOENT" });
+  assert.equal((await readState(value))?.links.shared, undefined);
 });
 
 test("leaves a user link that reaches elsewhere through '..' on deselect and update", async (t) => {
@@ -1276,6 +1280,7 @@ test("does not count another skill's link at the new name of a rename", async (t
   value.config.paperclipSkillSync = { desiredSkills: ["example/a"] };
   await runSync(value);
   assert.equal(await fs.readlink(linkPath(value, "old")), a);
+  await assert.rejects(fs.lstat(linkPath(value, "new")), { code: "ENOENT" });
 });
 
 test("removes the old link and fails a rename when neither link is usable", async (t) => {
@@ -1467,4 +1472,83 @@ test("reports a dangling state symlink only when the path is one", async (t) => 
   const snapshot = await listSkills(value.ctx);
   assert.ok(snapshot.warnings.some((warning) => warning.includes("could not be read")));
   assert.ok(!snapshot.warnings.some((warning) => warning.includes("symlink")));
+});
+
+test("prunes a revoked owner even when the replacement only warns", async (t) => {
+  for (const missing of [false, true]) {
+    const { value, v2 } = await installAtOldName(t, EXTRA_KEY);
+    const key = missing ? "example/replacement" : "paperclipai/paperclip/complain";
+    setCatalog(value, [{ key, runtimeName: "old", source: v2, sourceStatus: missing ? "missing" : "available" }]);
+    value.config.paperclipSkillSync = { desiredSkills: missing ? [key] : [] };
+    await runSync(value);
+    await assert.rejects(fs.lstat(linkPath(value, "old")), { code: "ENOENT" });
+    assert.equal((await readState(value))?.links.old, undefined);
+  }
+});
+
+test("keeps a rename fallback under a reassigned name until the new mount succeeds", async (t) => {
+  for (const key of [EXTRA_KEY, OPERATIONAL_KEY]) {
+    for (const reverse of [false, true]) {
+      for (const missing of [false, true]) {
+        const { value, v1, v2 } = await installAtOldName(t, key);
+        const incoming: CatalogEntry = {
+          key: "example/other", runtimeName: "old", source: value.extraSource,
+          sourceStatus: missing ? "missing" : "available",
+        };
+        const renamed = { key, runtimeName: "new", source: v2 };
+        setCatalog(value, reverse ? [renamed, incoming] : [incoming, renamed]);
+        if (missing) value.config.paperclipSkillSync = { desiredSkills: [key, incoming.key] };
+        const logs = await runSync(value);
+        assert.ok(logs.some((line) => line.includes("keeping the previous link old")));
+        assert.equal(await fs.readlink(linkPath(value, "old")), v1);
+        assert.equal((await readState(value))?.links.old?.key, key);
+        const { entries } = await listSkills(value.ctx);
+        assert.equal(entries.find((row) => row.runtimeName === "old" && row.key === key)?.state, "stale");
+        assert.equal(entries.find((row) => row.key === incoming.key)?.state, missing ? "missing" : "available");
+        await makeSource(value.root, "v2");
+        await runSync(value);
+        assert.equal(await fs.readlink(linkPath(value, "new")), v2);
+        await assert.rejects(fs.lstat(linkPath(value, "old")), { code: "ENOENT" });
+      }
+    }
+  }
+});
+
+test("never mounts or claims a lexically collapsed catalog source", async (t) => {
+  for (const form of ["absolute", "relative", "cwd"]) {
+    const value = await fixture(t);
+    const collapsed = await makeSource(value.cwd, "skill");
+    await makeSource(value.root, "cache/skill");
+    const release = path.join(value.root, "cache", "release");
+    await fs.mkdir(release);
+    await fs.symlink(release, path.join(value.cwd, "vendor"));
+    const base = value.cwd;
+    if (form === "cwd") value.config.cwd = `  ${base}/vendor/..  `;
+    const source = form === "cwd" ? "skill" : form === "relative" ? "vendor/../skill" : `${base}/vendor/../skill`;
+    setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "extra", source }]);
+    value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+    await assert.rejects(runSync(value), SkillMountError);
+    const link = linkPath(value, "extra");
+    await assert.rejects(fs.lstat(link), { code: "ENOENT" });
+    await fs.symlink(collapsed, link);
+    for (const snapshot of [await listSkills(value.ctx), await syncSkills(value.ctx, [EXTRA_KEY]), await syncSkills(value.ctx, [])]) {
+      assert.equal(snapshot.entries[0]?.state, "external");
+      assert.ok(snapshot.warnings.some((warning) => warning.includes("ambiguous source")));
+    }
+    assert.equal((await readState(value))?.links.extra, undefined);
+    assert.equal(await fs.readlink(link), collapsed);
+  }
+});
+
+test("rejects parent traversal in stored ownership evidence", async (t) => {
+  for (const field of ["source", "previousSource"]) {
+    const { value, v1 } = await installAtOldName(t, EXTRA_KEY);
+    const state = await readState(value);
+    assert.ok(state);
+    state.links.old = { key: EXTRA_KEY, source: value.extraSource, [field]: `${value.root}/alias/../v1` };
+    await writeState(value, state);
+    setCatalog(value, []);
+    await syncSkills(value.ctx, []);
+    assert.equal(await fs.readlink(linkPath(value, "old")), v1);
+  }
 });

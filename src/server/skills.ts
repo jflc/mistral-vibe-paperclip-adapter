@@ -21,6 +21,7 @@ import { readConfig, type VibeAdapterConfig } from "./config.js";
 import { withSkillSyncLock } from "./skill-lock.js";
 import {
   errorMessage,
+  hasParentSegment,
   loadSkillLinksState,
   normalizeSkillSource,
   persistSkillLinksState,
@@ -62,9 +63,14 @@ interface ApplyResult {
   retained: ReadonlyMap<string, string>;
 }
 
+interface SkillEntry extends PaperclipSkillEntry {
+  /** Only this path may be used for mounting or verifying ownership. */
+  mountSource: string | null;
+}
+
 interface LoadedSkills {
   config: VibeAdapterConfig;
-  entries: PaperclipSkillEntry[];
+  entries: SkillEntry[];
   desiredSkills: string[];
   desiredKeys: ReadonlySet<string>;
   /** Explicitly chosen keys only (paperclipSkillSync.desiredSkills). Just these can fail a run; the legacy resolver's force-desired keys (operational, feedback) warn only — the operational skill has its own check. */
@@ -114,15 +120,13 @@ function hasUnsafeKey(loaded: LoadedSkills, ...keys: (string | undefined)[]): bo
   return keys.some((key) => key !== undefined && loaded.unsafeKeys.has(normalizedKey(key)));
 }
 
-const LINK_SEPARATOR = process.platform === "win32" ? /[\\/]/ : "/";
-
 /**
  * Where a link's text leads, or null when it has a ".." segment: collapsing
  * ".." lexically can name a different directory from the one the filesystem
  * reaches through a symlinked parent. The adapter never writes such text.
  */
 function resolveLinkText(linkPath: string, text: string): string | null {
-  if (text.split(LINK_SEPARATOR).includes("..")) return null;
+  if (hasParentSegment(text)) return null;
   return path.resolve(path.dirname(linkPath), text);
 }
 
@@ -159,9 +163,9 @@ function matchesRecord(targetPath: string | null, record: ManagedSkillLinkRecord
 }
 
 /** A symlink Paperclip may remove: it matches the record, or points exactly at the catalog source. */
-function isOwnedLink(live: LiveTarget, record: ManagedSkillLinkRecord | undefined, catalogSource: string): boolean {
+function isOwnedLink(live: LiveTarget, record: ManagedSkillLinkRecord | undefined, catalogSource: string | null): boolean {
   if (live.kind !== "symlink" || live.targetPath === null) return false;
-  return matchesRecord(live.targetPath, record) || samePath(live.targetPath, catalogSource);
+  return matchesRecord(live.targetPath, record) || (catalogSource !== null && samePath(live.targetPath, catalogSource));
 }
 
 function linksTo(inspection: Inspection, source: string | null): boolean {
@@ -215,10 +219,12 @@ async function loadSkills(configValue: Record<string, unknown>, config: VibeAdap
   // so a forced feedback skill never takes the name of a chosen one.
   const priority = (entry: PaperclipSkillEntry): number =>
     isOperationalKey(entry.key) ? 3 : explicitDesiredKeys.has(entry.key) ? 2 : desiredKeys.has(entry.key) ? 1 : 0;
-  const seen = new Map<string, PaperclipSkillEntry>();
+  const seen = new Map<string, SkillEntry>();
   const dropped: PaperclipSkillEntry[] = [];
   for (const raw of rawEntries) {
-    const entry: PaperclipSkillEntry = { ...raw, source: normalizeSkillSource(raw.source, config.cwd) };
+    const mountSource = normalizeSkillSource(raw.source, config.cwd, String(configValue.cwd));
+    if (!mountSource) warnings.push(`Skill ${raw.key} has an ambiguous source containing ".." and cannot be mounted from it.`);
+    const entry: SkillEntry = { ...raw, source: mountSource ?? raw.source, mountSource };
     const folded = entry.runtimeName.toLowerCase();
     const existing = seen.get(folded);
     if (!existing) {
@@ -369,7 +375,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
    * disabled (no untracked links that could never be cleaned up) or the source
    * is not usable. The ownership record is saved before the link is created.
    */
-  const install = async (entry: PaperclipSkillEntry, target: string, record: ManagedSkillLinkRecord | undefined): Promise<void> => {
+  const install = async (entry: SkillEntry, target: string, record: ManagedSkillLinkRecord | undefined): Promise<void> => {
     const { key, runtimeName: name } = entry;
     const fail = (warning: string): void => {
       warnings.push(warning);
@@ -379,12 +385,12 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       trackingDeferredKeys.add(key);
       return fail(`Skill ${key} was not mounted because ownership tracking is disabled; no untracked link was created.`);
     }
-    if (!(await usableSkillDirectory(entry.source))) return fail(`Skill ${key} was not mounted because the selected source is not usable.`);
-    if (!(await setRecord(name, { key, source: entry.source }))) {
+    if (!entry.mountSource || !(await usableSkillDirectory(entry.mountSource))) return fail(`Skill ${key} was not mounted because the selected source is not usable.`);
+    if (!(await setRecord(name, { key, source: entry.mountSource }))) {
       await setRecord(name, record);
       return fail(`Skill ${key} could not be mounted because its ownership record could not be saved.`);
     }
-    await createLink(entry.source, target);
+    await createLink(entry.mountSource, target);
     const after = await inspectLiveTarget(target);
     if (after.status === "error") {
       // Indeterminate: the link may be on disk. Keep the committed journal
@@ -392,7 +398,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       warnings.push(`Skill ${key} was created but could not be verified; keeping its ownership record: ${after.message}`);
       return;
     }
-    if (linksTo(after, entry.source)) return;
+    if (linksTo(after, entry.mountSource)) return;
     await setRecord(name, record);
     if (after.status === "present") warnOccupied(name, target);
     else fail(`Skill ${key} could not be mounted.`);
@@ -414,8 +420,10 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     if (inspected.status === "absent") return;
     const owner = managedKeyOf(inspected.live, state.links[name]);
     if (owner === null) return;
-    if (!sameKey(owner, key)) warnings.push(`Skill ${key} is not mounted: the managed link ${name} still belongs to skill ${owner}.`);
-    else if (!(await usableSkillDirectory(target))) warnings.push(`Skill ${key} is linked at ${name} but its source is not usable.`);
+    if (!sameKey(owner, key)) {
+      if (mountFailedKeys.includes(key)) return;
+      warnings.push(`Skill ${key} is not mounted: the managed link ${name} still belongs to skill ${owner}.`);
+    } else if (!(await usableSkillDirectory(target))) warnings.push(`Skill ${key} is linked at ${name} but its source is not usable.`);
     else return;
     mountFailedKeys.push(key);
   };
@@ -429,7 +437,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
    * during which an external actor may replace the entry). Failures keep or
    * revert the record — ownership evidence is never deleted here.
    */
-  const repoint = async (entry: PaperclipSkillEntry, target: string, mounted: { key: string; source: string }, record: ManagedSkillLinkRecord): Promise<void> => {
+  const repoint = async (entry: SkillEntry, target: string, mounted: { key: string; source: string }, record: ManagedSkillLinkRecord): Promise<void> => {
     const name = entry.runtimeName;
     if (cleanupDisabledReason) {
       warnings.push(`Skill ${entry.key} was not updated because cleanup is disabled for this sync (${cleanupDisabledReason}); the existing link was kept.`);
@@ -439,16 +447,17 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       warnings.push(`Skill ${entry.key} was not updated because an unsafe catalog entry shares its key; the existing link was kept.`);
       return;
     }
-    // Preflight the selected source before touching anything: repointing to an
-    // unusable source must not destroy a working older link.
-    if (!(await usableSkillDirectory(entry.source))) {
-      warnings.push(`Skill ${entry.key} was not updated because the selected source is not usable; the existing link was kept.`);
+    // A previous version can stand in for the same key. Other owners are
+    // reconciled separately after the mount attempts.
+    if (!entry.mountSource || !(await usableSkillDirectory(entry.mountSource))) {
+      const outcome = sameKey(mounted.key, entry.key) ? "; the existing link was kept" : "";
+      warnings.push(`Skill ${entry.key} was not updated because the selected source is not usable${outcome}.`);
       return;
     }
     const previousSource = mounted.source;
     /** Record what is still on disk: the old source, under the old key. */
     const revert = () => setRecord(name, { key: mounted.key, source: previousSource });
-    const journal: ManagedSkillLinkRecord = { key: entry.key, source: entry.source, previousSource };
+    const journal: ManagedSkillLinkRecord = { key: entry.key, source: entry.mountSource, previousSource };
     if (mounted.key !== entry.key) journal.previousKey = mounted.key;
     if (!(await setRecord(name, journal))) {
       await setRecord(name, record);
@@ -469,15 +478,15 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         return;
       }
     }
-    await createLink(entry.source, target);
+    await createLink(entry.mountSource, target);
     const after = await inspectLiveTarget(target);
     if (after.status === "error") {
       // Indeterminate, as in install: keep the journal record.
       warnings.push(`Skill ${entry.key} was updated but could not be verified; keeping its ownership record: ${after.message}`);
       return;
     }
-    if (linksTo(after, entry.source)) {
-      await setRecord(name, { key: entry.key, source: entry.source });
+    if (linksTo(after, entry.mountSource)) {
+      await setRecord(name, { key: entry.key, source: entry.mountSource });
       return;
     }
     if (after.status === "absent") {
@@ -500,6 +509,9 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   // desired check: run-cancellation behavior depends on that warning firing.
   // Unsafe names gate cleanup per key, never globally, so one odd name cannot
   // freeze every other skill's cleanup.
+  // A reused name may still hold another key's only working installation.
+  // Decide its fate after every key has had a chance to mount at its new name.
+  const reassigned = new Map<string, { owner: string; source: string; incoming: SkillEntry }>();
   const desiredEntries: PaperclipSkillEntry[] = [];
   for (const entry of entries) {
     const { runtimeName: name, key } = entry;
@@ -517,6 +529,15 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     }
     const live = inspected.status === "present" ? inspected.live : null;
 
+    const owner = live && managedKeyOf(live, record);
+    if (owner && live?.targetPath && !sameKey(owner, key)) {
+      reassigned.set(name, { owner, source: live.targetPath, incoming: entry });
+      if (!isDesired || isPaperclipSkillSourceMissing(entry)) {
+        if (isDesired) warnings.push(`Skill ${key} is desired but its source is missing.`);
+        continue;
+      }
+    }
+
     // Missing source: revoked content must not stay discoverable — except the
     // operational skill, where a temporary materialization failure must not
     // destroy a working setup (keep the last-known link and warn).
@@ -530,7 +551,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         if (isDesired) warnings.push(`Skill ${key} is desired but its source is missing.`);
         continue;
       }
-      if (isOwnedLink(live, record, entry.source)) {
+      if (isOwnedLink(live, record, entry.mountSource)) {
         if (hasUnsafeKey(loaded, key, record?.key, record?.previousKey)) {
           warnings.push(`Skill ${key} source is missing, but an unsafe catalog entry shares its key; keeping link ${name}.`);
           continue;
@@ -559,12 +580,11 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         await install(entry, target, record);
         continue;
       }
-      const owner = managedKeyOf(live, record);
-      if (linksTo(inspected, entry.source)) {
+      if (entry.mountSource && linksTo(inspected, entry.mountSource)) {
         // Already correct: upsert the record (adoption of pre-state-file
         // links, journal clearing after a crash).
-        if (!record || record.key !== key || record.source !== entry.source || record.previousSource !== undefined) {
-          await setRecord(name, { key, source: entry.source });
+        if (!record || record.key !== key || record.source !== entry.mountSource || record.previousSource !== undefined) {
+          await setRecord(name, { key, source: entry.mountSource });
         }
       } else if (record && owner !== null && live.targetPath !== null) {
         // Verified-owned link at a recorded source, including the journal of a
@@ -583,7 +603,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       if (record) await setRecord(name, undefined);
       continue;
     }
-    if (isOwnedLink(live, record, entry.source)) {
+    if (isOwnedLink(live, record, entry.mountSource)) {
       if (hasUnsafeKey(loaded, key, record?.key, record?.previousKey)) {
         warnings.push(`Stale skill link ${name} was kept because an unsafe catalog entry shares its key.`);
         continue;
@@ -597,7 +617,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       else if (removed === "reappeared") warnings.push(`Stale skill ${name} changed during cleanup and was kept.`);
       continue;
     }
-    if (live.kind !== "symlink" && live.targetPath !== null && samePath(live.targetPath, entry.source)) {
+    if (live.kind !== "symlink" && live.targetPath !== null && entry.mountSource && samePath(live.targetPath, entry.mountSource)) {
       warnings.push(`Stale skill ${name} was not removed because it is not a symlink.`);
       continue;
     }
@@ -618,7 +638,8 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   // held too: only a confirmed problem may authorize its removal.
   const kept = new Set<string>();
   for (const [name, record] of Object.entries(state.links)) {
-    if (loaded.catalogNames.has(name.toLowerCase())) continue;
+    const prior = reassigned.get(name);
+    if (!prior && loaded.catalogNames.has(name.toLowerCase())) continue;
     const linkPath = path.join(skillsHome, name);
     const inspected = await inspectLiveTarget(linkPath);
     if (inspected.status === "error") {
@@ -628,19 +649,34 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     }
     if (inspected.status === "absent") continue;
     const key = managedKeyOf(inspected.live, record);
+    if (prior) {
+      // Only reconcile the original occupant. A successful swap or adoption
+      // transfers the name, and a concurrent user replacement is never ours.
+      if (!key || !sameKey(key, prior.owner) || !linksTo(inspected, prior.source)) {
+        reassigned.delete(name);
+        continue;
+      }
+      const { incoming } = prior;
+      if (desired.has(incoming.key) && !isPaperclipSkillSourceMissing(incoming)) {
+        // requireMounted cannot detect a failed replacement after pruning.
+        mountFailedKeys.push(incoming.key);
+        warnings.push(`Skill ${incoming.key} is not mounted: the managed link ${name} still belongs to skill ${key}.`);
+      }
+    }
     if (key === null || !(await awaitsMount(key))) continue;
     if ((await skillDirectoryState(linkPath)) !== "unusable") kept.add(name);
   }
 
-  // Pass 2 — recorded links whose runtime name left the catalog. An absent
+  // Pass 2 — recorded links whose runtime name left the catalog or changed hands. An absent
   // field (discovery fallback) or malformed entries must never authorize
   // pruning. Records whose key is shared with an unsafe-named entry are kept.
   // Removals happen even when the key is still desired (revocation wins); a
   // warning is emitted in that case. Links kept for a rename are skipped.
   if (!cleanupDisabledReason) {
     for (const [name, record] of Object.entries(state.links)) {
-      if (loaded.catalogNames.has(name.toLowerCase()) || kept.has(name)) continue;
-      if (hasUnsafeKey(loaded, record.key, record.previousKey)) {
+      const prior = reassigned.get(name);
+      if (kept.has(name) || (!prior && loaded.catalogNames.has(name.toLowerCase()))) continue;
+      if (hasUnsafeKey(loaded, record.key, record.previousKey, prior?.incoming.key)) {
         warnings.push(`Skill link ${name} (key ${record.key}) was kept because an unsafe catalog entry shares its key.`);
         continue;
       }
@@ -660,15 +696,22 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         continue;
       }
       const { live } = inspected;
+      if (prior && !linksTo(inspected, prior.source)) {
+        warnings.push(`Skill link ${name} changed during reconciliation and was kept.`);
+        continue;
+      }
       if (live.kind === "symlink" && matchesRecord(live.targetPath, record)) {
         const removed = await removeVerifiedLink(target, live.targetPath);
         if (removed === "removed") {
           await setRecord(name, undefined);
-          const renamed = entries.some((entry) => desired.has(entry.key) && sameKey(entry.key, record.key));
+          const owner = prior?.owner ?? managedKeyOf(live, record) ?? record.key;
+          const renamed = entries.some((entry) => desired.has(entry.key) && sameKey(entry.key, owner));
           if (renamed) {
-            warnings.push(`Skill ${record.key} changed runtime name; removed its managed link under the previous name ${name}.`);
-          } else if (desired.has(record.key)) {
-            warnings.push(`Skill ${record.key} is no longer in the Paperclip catalog; removed its managed link ${name}.`);
+            warnings.push(`Skill ${owner} changed runtime name; removed its managed link under the previous name ${name}.`);
+          } else if (prior) {
+            warnings.push(`Removed managed link ${name} for revoked skill ${owner}.`);
+          } else if (desired.has(owner)) {
+            warnings.push(`Skill ${owner} is no longer in the Paperclip catalog; removed its managed link ${name}.`);
           }
         } else if (removed === "reappeared") {
           warnings.push(`Stale skill link ${name} changed during cleanup and was kept.`);
@@ -773,7 +816,7 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
     // Our own link for another skill is not the operational skill.
     const owner = managedKeyOf(live, loaded.links.state.links[operational.runtimeName]);
     if ((owner === null || isOperationalKey(owner)) && (await usableSkillDirectory(linkPath))) {
-      if (!linksTo(inspected, operational.source)) {
+      if (!linksTo(inspected, operational.mountSource)) {
         warnings.push(`Operational skill ${operational.key} is mounted from a source different from the catalog selection; running with the mounted version.`);
       }
       return null;
@@ -817,10 +860,10 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
     const index = entries.findIndex((entry) => entry.runtimeName === name);
     const current = index >= 0 ? entries[index] : undefined;
     if (!current) continue;
-    // A source-missing entry keeps adapter-utils' honest "missing" state.
-    if (current.state === "missing" && current.sourcePath == null) continue;
-    if (loaded.catalogNames.has(name.toLowerCase())) {
-      const pendingUpdate = current.sourcePath != null && !samePath(live.targetPath, current.sourcePath);
+    const selected = loaded.entries.find((entry) => entry.runtimeName === name);
+    if (selected && sameKey(owner, current.key)) {
+      if (isPaperclipSkillSourceMissing(selected)) continue;
+      const pendingUpdate = !selected.mountSource || !samePath(live.targetPath, selected.mountSource);
       entries[index] = {
         ...current,
         managed: true,
@@ -847,8 +890,11 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
         : stillDesired
           ? "Managed link for a desired skill that is no longer in the Paperclip catalog"
           : "Managed link no longer in the Paperclip catalog";
-      entries[index] = {
-        ...current,
+      // Keep the incoming catalog row separate from the previous owner's link.
+      entries[selected ? entries.length : index] = {
+        runtimeName: name,
+        sourcePath: null,
+        targetPath: live.targetPath,
         key: owner,
         desired: stillDesired,
         managed: true,
@@ -885,11 +931,17 @@ async function readComparableSkillTargets(skillsHome: string): Promise<Map<strin
 
 async function snapshot(loaded: LoadedSkills, applyWarnings: string[]): Promise<AdapterSkillSnapshot> {
   const installed = await readComparableSkillTargets(loaded.skillsHome);
+  const catalogTargets = new Map(installed);
+  for (const { runtimeName, key } of loaded.entries) {
+    const live = installed.get(runtimeName);
+    const owner = live && managedKeyOf(live, loaded.links.state.links[runtimeName]);
+    if (owner && !sameKey(owner, key)) catalogTargets.delete(runtimeName);
+  }
   const base = buildPersistentSkillSnapshot({
     adapterType: type,
     availableEntries: loaded.entries,
     desiredSkills: loaded.desiredSkills,
-    installed,
+    installed: catalogTargets,
     skillsHome: loaded.skillsHome,
     locationLabel: loaded.skillsHome,
     installedDetail: INSTALLED_DETAIL,

@@ -93,9 +93,16 @@ export function skillLinksStatePath(vibeHome: string, scope: SkillSyncScope): st
   return path.join(vibeHome, STATE_DIRECTORY, `${hash}.json`);
 }
 
+// Resolving ".." lexically can cross a symlinked parent and change the target.
+export function hasParentSegment(value: string): boolean {
+  return value.split(process.platform === "win32" ? /[\\/]/ : "/").includes("..");
+}
+
 /** Normalize a configured source for comparison and for symlink text. */
-export function normalizeSkillSource(raw: string, cwd: string): string {
-  return path.resolve(cwd, raw.trim());
+export function normalizeSkillSource(raw: string, cwd: string, rawCwd: string): string | null {
+  const source = raw.trim();
+  if (hasParentSegment(source) || (!path.isAbsolute(source) && hasParentSegment(rawCwd.trim()))) return null;
+  return path.resolve(cwd, source);
 }
 
 /**
@@ -115,7 +122,7 @@ export function samePath(a: string, b: string): boolean {
 function normalizeStoredSource(value: unknown): string | null {
   if (typeof value !== "string" || !value.trim()) return null;
   const trimmed = value.trim();
-  if (!path.isAbsolute(trimmed)) return null;
+  if (!path.isAbsolute(trimmed) || hasParentSegment(trimmed)) return null;
   return path.resolve(trimmed);
 }
 
