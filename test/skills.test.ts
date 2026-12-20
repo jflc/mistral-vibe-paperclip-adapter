@@ -1646,8 +1646,8 @@ test("keeps a working link when the new source depends on the link being replace
     const record = (await readState(value))?.links.extra;
     assert.equal(record?.source, value.extraSource);
     assert.equal(record?.previousSource, undefined);
-    assert.ok(snapshot.warnings.some((warning) => warning.includes("not usable")), form);
-    assert.notEqual(snapshot.entries.find((row) => row.key === EXTRA_KEY)?.state, "installed", form);
+    assert.ok(snapshot.warnings.some((warning) => warning.includes("resolves through the link being replaced")), form);
+    assert.equal(snapshot.entries.find((row) => row.key === EXTRA_KEY)?.state, "stale", form);
     await runSync(value);
   }
 });
@@ -1694,5 +1694,54 @@ test("keeps a rename fallback when a force-desired feedback skill takes the reus
       assert.equal(await fs.readlink(linkPath(value, "old")), feedback.source, label);
       assert.equal((await readState(value))?.links.old?.key, FEEDBACK_KEY, label);
     }
+  }
+});
+
+test("keeps a rename fallback when its replacement is built from the name being taken over", async (t) => {
+  for (const form of ["direct", "below"]) {
+    for (const reverse of [false, true]) {
+      const value = await fixture(t);
+      const v1 = await makeSource(value.root, "v1");
+      await makeSource(v1, "sub");
+      const feedbackDir = await makeSource(value.root, "fb");
+      const operational = catalogEntry(value, OPERATIONAL_KEY);
+      setCatalog(value, [operational, { key: EXTRA_KEY, runtimeName: "old", source: v1 }]);
+      value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+      await runSync(value);
+
+      const old = linkPath(value, "old");
+      const renamed: CatalogEntry = { key: EXTRA_KEY, runtimeName: "new", source: form === "direct" ? old : path.join(old, "sub") };
+      const feedback: CatalogEntry = { key: FEEDBACK_KEY, runtimeName: "old", source: feedbackDir };
+      setCatalog(value, [operational, ...(reverse ? [renamed, feedback] : [feedback, renamed])]);
+      await runSync(value);
+
+      const label = `${form} reverse=${reverse}`;
+      assert.equal(await fs.readlink(old), v1, label);
+      assert.equal((await readState(value))?.links.old?.key, EXTRA_KEY, label);
+      const served = await fs.readFile(path.join(linkPath(value, "new"), "SKILL.md"), "utf8").catch(() => "");
+      assert.ok(!served.includes("name: fb"), label);
+
+      // An independent source releases the name to the feedback skill.
+      renamed.source = await makeSource(value.root, "v2");
+      await runSync(value);
+      assert.equal(await fs.readlink(linkPath(value, "new")), renamed.source, label);
+      assert.equal(await fs.readlink(old), feedbackDir, label);
+      assert.equal((await readState(value))?.links.old?.key, FEEDBACK_KEY, label);
+    }
+  }
+});
+
+test("never reports a link under an unsafe name as installed", async (t) => {
+  const value = await fixture(t);
+  const source = path.join(value.root, "unsafe-source");
+  await fs.mkdir(source);
+  await fs.mkdir(path.join(value.vibeHome, "skills"), { recursive: true });
+  await fs.symlink(source, path.join(value.vibeHome, "skills", "bad name"), "dir");
+  setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY), { key: EXTRA_KEY, runtimeName: "bad name", source }]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  for (const snapshot of [await listSkills(value.ctx), await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY])]) {
+    const rows = snapshot.entries.filter((row) => row.runtimeName === "bad name");
+    assert.ok(rows.length > 0);
+    assert.ok(rows.every((row) => row.state !== "installed"));
   }
 });

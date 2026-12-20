@@ -522,6 +522,8 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   const reassigned = new Map<string, { owner: string; source: string; incoming: SkillEntry }>();
   const desiredEntries: PaperclipSkillEntry[] = [];
   const takeovers: { entry: SkillEntry; target: string }[] = [];
+  /** Names a deferred takeover left to their owner: pass 2 must not prune them this sync. */
+  const protectedNames = new Set<string>();
 
   /** True when the catalog still carries this desired skill but none of its names holds it. */
   const awaitsMount = async (key: string): Promise<boolean> => {
@@ -529,6 +531,17 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     const mounted = await Promise.all(replacements.map((entry) =>
       isMounted(path.join(skillsHome, entry.runtimeName), entry.key, state.links[entry.runtimeName])));
     return replacements.length > 0 && !mounted.includes(true);
+  };
+
+  /** True when a mounted replacement of this owner is built on `target`, or cannot be shown to be independent of it. */
+  const replacementDependsOn = async (owner: string, target: string): Promise<boolean> => {
+    for (const replacement of mountableEntries(loaded, owner)) {
+      const inspected = await inspectInstalledSkillTarget(path.join(skillsHome, replacement.runtimeName));
+      if (inspected.status === "error") return true;
+      if (inspected.status !== "present" || inspected.live.kind !== "symlink" || !inspected.live.targetPath) continue;
+      if ((await dependsOnLink(inspected.live.targetPath, target)) !== false) return true;
+    }
+    return false;
   };
 
   /** A force-desired skill (not chosen, not operational) taking a name an explicit or operational skill holds. */
@@ -672,12 +685,20 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   for (const { entry, target } of takeovers) {
     const inspected = await inspectInstalledSkillTarget(target);
     if (inspected.status === "error") {
-      warnings.push(`Could not inspect skill entry ${entry.runtimeName}; leaving it and its record untouched: ${inspected.message}`);
+      warnings.push(`Could not inspect skill entry ${entry.runtimeName}; skipping its takeover and keeping the link: ${inspected.message}`);
+      protectedNames.add(entry.runtimeName);
       continue;
     }
     const record = state.links[entry.runtimeName];
     const owner = inspected.status === "present" ? managedKeyOf(inspected.live, record) : null;
-    if (owner && !sameKey(owner, entry.key) && (await awaitsMount(owner)) && (await skillDirectoryState(target)) !== "unusable") continue;
+    if (owner && !sameKey(owner, entry.key)) {
+      if ((await awaitsMount(owner)) && (await skillDirectoryState(target)) !== "unusable") continue;
+      if (await replacementDependsOn(owner, target)) {
+        warnings.push(`Skill ${entry.key} was not mounted at ${entry.runtimeName}: the mounted replacement for skill ${owner} depends on that link.`);
+        protectedNames.add(entry.runtimeName);
+        continue;
+      }
+    }
     await mountDesired(entry, target, inspected, record, owner);
   }
 
@@ -685,7 +706,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   // working link under the previous one. Decided before pass 2 prunes, so it
   // also holds when cleanup is disabled. A link that cannot be inspected is
   // held too: only a confirmed problem may authorize its removal.
-  const kept = new Set<string>();
+  const kept = new Set<string>(protectedNames);
   for (const [name, record] of Object.entries(state.links)) {
     const prior = reassigned.get(name);
     if (!prior && loaded.catalogNames.has(name.toLowerCase())) continue;
@@ -813,12 +834,15 @@ async function usableSkillDirectory(targetPath: string): Promise<boolean> {
  * parents but not the last component, so an alias of the skills directory and
  * a path below the link are both caught, while an unrelated alias of the same
  * directory is not. Null when the answer cannot be established. This only ever
- * vetoes a mutation; it never establishes ownership.
+ * vetoes a mutation; it never establishes ownership. It examines the lexical
+ * prefixes of `source`, not every hop of a symlink chain the final component
+ * may lead into.
  */
 async function dependsOnLink(source: string, target: string): Promise<boolean | null> {
   try {
     const link = await fs.lstat(target, { bigint: true });
-    if (link.ino === 0n) return null;
+    // Filesystems without stable inode numbers fall back to the lexical guard.
+    if (link.ino === 0n) return false;
     const { root } = path.parse(source);
     let prefix = root;
     for (const part of source.slice(root.length).split(path.sep).filter(Boolean)) {
@@ -1031,7 +1055,9 @@ async function snapshot(loaded: LoadedSkills, applyWarnings: string[]): Promise<
 /** Never report a link as installed unless its skill directory is confirmed usable. */
 async function confirmInstalledRows(base: AdapterSkillSnapshot, skillsHome: string): Promise<AdapterSkillSnapshot> {
   const entries = await Promise.all(base.entries.map(async (entry) => {
-    if (entry.state !== "installed" || !entry.runtimeName || !SAFE_SKILL_NAME.test(entry.runtimeName)) return entry;
+    if (entry.state !== "installed") return entry;
+    // An unsafe name is never joined into a path or statted: it cannot be confirmed.
+    if (!entry.runtimeName || !SAFE_SKILL_NAME.test(entry.runtimeName)) return { ...entry, state: "stale" as const, detail: UNVERIFIED_DETAIL };
     const state = await skillDirectoryState(path.join(skillsHome, entry.runtimeName));
     if (state === "usable") return entry;
     const detail = state === "unusable" ? UNUSABLE_DETAIL : UNVERIFIED_DETAIL;
