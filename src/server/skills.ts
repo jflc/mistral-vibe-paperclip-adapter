@@ -407,7 +407,11 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     const { key, runtimeName: name } = entry;
     if (isOperationalKey(key)) return;
     const inspected = await inspectLiveTarget(target);
-    if (inspected.status !== "present") return;
+    if (inspected.status === "error") {
+      warnings.push(`Could not verify the mount for skill ${key} at ${name}: ${inspected.message}`);
+      return;
+    }
+    if (inspected.status === "absent") return;
     const owner = managedKeyOf(inspected.live, state.links[name]);
     if (owner === null) return;
     if (!sameKey(owner, key)) warnings.push(`Skill ${key} is not mounted: the managed link ${name} still belongs to skill ${owner}.`);
@@ -612,20 +616,20 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   // working link under the previous one. Decided before pass 2 prunes, so it
   // also holds when cleanup is disabled. A link that cannot be inspected is
   // held too: only a confirmed problem may authorize its removal.
-  const kept = new Map<string, string>();
+  const kept = new Set<string>();
   for (const [name, record] of Object.entries(state.links)) {
     if (loaded.catalogNames.has(name.toLowerCase())) continue;
     const linkPath = path.join(skillsHome, name);
     const inspected = await inspectLiveTarget(linkPath);
     if (inspected.status === "error") {
       warnings.push(`Could not inspect skill link ${name}; keeping it and its record: ${inspected.message}`);
-      kept.set(name, record.key);
+      kept.add(name);
       continue;
     }
     if (inspected.status === "absent") continue;
     const key = managedKeyOf(inspected.live, record);
     if (key === null || !(await awaitsMount(key))) continue;
-    if ((await skillDirectoryState(linkPath)) !== "unusable") kept.set(name, key);
+    if ((await skillDirectoryState(linkPath)) !== "unusable") kept.add(name);
   }
 
   // Pass 2 — recorded links whose runtime name left the catalog. An absent
@@ -681,8 +685,13 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     await requireMounted(entry, path.join(skillsHome, entry.runtimeName));
   }
   const retained = new Map<string, string>();
-  for (const [name, key] of kept) {
-    if (!(await awaitsMount(key)) || !(await isMounted(path.join(skillsHome, name), key, state.links[name]))) continue;
+  for (const name of kept) {
+    const linkPath = path.join(skillsHome, name);
+    const inspected = await inspectLiveTarget(linkPath);
+    if (inspected.status !== "present") continue;
+    // A journaled link may still point to the previous skill after an interrupted repoint.
+    const key = managedKeyOf(inspected.live, state.links[name]);
+    if (key === null || !(await awaitsMount(key)) || !(await usableSkillDirectory(linkPath))) continue;
     warnings.push(`Skill ${key} is not mounted under its new runtime name; keeping the previous link ${name}.`);
     retained.set(normalizedKey(key), name);
   }

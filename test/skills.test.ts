@@ -1342,13 +1342,12 @@ test("does not blame disabled tracking for an installed skill with an unusable s
   );
 });
 
-/** Make the first fs call matching `target` fail with EIO, then behave normally. */
-function failOnce(t: TestContext, method: "lstat" | "stat", target: string): void {
+/** Fail one matching fs call with EIO, counting from one. */
+function failOnce(t: TestContext, method: "lstat" | "stat", target: string, call = 1): void {
   const original = fs[method].bind(fs) as (file: string) => Promise<unknown>;
-  let pending = true;
+  let matches = 0;
   t.mock.method(fs, method, (async (file: string) => {
-    if (pending && file === target) {
-      pending = false;
+    if (file === target && ++matches === call) {
       throw Object.assign(new Error("EIO"), { code: "EIO" });
     }
     return original(file);
@@ -1398,6 +1397,33 @@ test("keeps the old operational link when the renamed skill's source is marked m
   assert.ok(logs.some((chunk) => chunk.includes("running with the previous link old")));
 });
 
+test("recovers the previous skill key after a transient inspection error during a rename", async (t) => {
+  const { value, v1, v2 } = await installAtOldName(t, EXTRA_KEY);
+  const state = await readState(value);
+  assert.ok(state);
+  state.links.old = {
+    key: "example/other",
+    source: value.operationalSource,
+    previousKey: EXTRA_KEY,
+    previousSource: v1,
+  };
+  await writeState(value, state);
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "new", source: v2 }]);
+  failOnce(t, "lstat", linkPath(value, "old"));
+  const logs = await runSync(value);
+  assert.ok(logs.some((line) => line.includes(`Skill ${EXTRA_KEY} is not mounted under its new runtime name`)));
+  assert.equal(await fs.readlink(linkPath(value, "old")), v1);
+});
+
+test("warns without failing the run when the final mount inspection fails", async (t) => {
+  const value = await fixture(t);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await runSync(value);
+  failOnce(t, "lstat", linkPath(value, "extra"), 2);
+  const logs = await runSync(value);
+  assert.ok(logs.some((line) => line.includes("extra") && line.includes("EIO")));
+});
+
 test("keeps a journaled link when the skill it was mounted for has an unsafe name", async (t) => {
   for (const name of ["shared", "gone"]) {
     const value = await fixture(t);
@@ -1407,7 +1433,10 @@ test("keeps a journaled link when the skill it was mounted for has an unsafe nam
     assert.ok(state);
     state.links[name] = { key: "example/b", source: path.join(value.root, "b"), previousSource: value.extraSource, previousKey: "example/a" };
     await writeState(value, state);
-    setCatalog(value, [{ key: "example/a", runtimeName: "../bad", source: value.extraSource }]);
+    setCatalog(value, [
+      { key: "example/a", runtimeName: "../bad", source: value.extraSource },
+      { key: "example/b", runtimeName: "shared", source: state.links[name].source },
+    ]);
     await syncSkills(value.ctx, []);
     assert.equal(await fs.readlink(linkPath(value, name)), value.extraSource);
   }
