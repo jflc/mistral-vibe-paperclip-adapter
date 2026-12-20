@@ -4,28 +4,58 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type { AdapterSkillContext } from "@paperclipai/adapter-utils";
-import { listSkills, syncSkills } from "../src/server/skills.js";
+import { listSkills, syncSkills, syncSkillsForRun, SkillMountError } from "../src/server/skills.js";
+import { skillLinksStatePath, type SkillLinksState, type SkillSyncScope } from "../src/server/skill-state.js";
 import { type } from "../src/metadata.js";
 
 const OPERATIONAL_KEY = "paperclipai/paperclip/paperclip";
 const EXTRA_KEY = "example/extra";
+const SCOPE: SkillSyncScope = { agentId: "agent-1", companyId: "company-1" };
+const WIN32 = process.platform === "win32";
+
+interface CatalogEntry {
+  key: string;
+  runtimeName: string;
+  source: string;
+  sourceStatus?: "available" | "missing";
+}
+
+type FixtureConfig = {
+  cwd: string;
+  vibeHome: string;
+  paperclipRuntimeSkills?: CatalogEntry[];
+  paperclipSkillSync?: { desiredSkills: string[] };
+};
+
+interface Fixture {
+  root: string;
+  cwd: string;
+  vibeHome: string;
+  operationalSource: string;
+  extraSource: string;
+  config: FixtureConfig;
+  ctx: AdapterSkillContext;
+}
+
+async function makeSource(root: string, name: string): Promise<string> {
+  const dir = path.join(root, name);
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, "SKILL.md"), `---\nname: ${name}\n---\n`);
+  return dir;
+}
 
 async function fixture(t: TestContext) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vibe-skills-test-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const cwd = path.join(root, "workspace");
   const vibeHome = path.join(root, "vibe-home");
-  const operationalSource = path.join(root, "operational");
-  const extraSource = path.join(root, "extra");
+  const operationalSource = await makeSource(root, "operational");
+  const extraSource = await makeSource(root, "extra");
   await Promise.all([
     fs.mkdir(cwd, { recursive: true }),
     fs.mkdir(vibeHome, { recursive: true }),
-    fs.mkdir(operationalSource, { recursive: true }),
-    fs.mkdir(extraSource, { recursive: true }),
   ]);
-  await fs.writeFile(path.join(operationalSource, "SKILL.md"), "---\nname: paperclip\n---\n");
-  await fs.writeFile(path.join(extraSource, "SKILL.md"), "---\nname: extra\n---\n");
-  const config = {
+  const config: FixtureConfig = {
     cwd,
     vibeHome,
     paperclipRuntimeSkills: [
@@ -33,20 +63,63 @@ async function fixture(t: TestContext) {
       { key: EXTRA_KEY, runtimeName: "extra", source: extraSource },
     ],
   };
-  const ctx: AdapterSkillContext = { agentId: "agent-1", companyId: "company-1", adapterType: type, config };
-  return { root, cwd, vibeHome, operationalSource, extraSource, config, ctx };
+  const ctx: AdapterSkillContext = { agentId: SCOPE.agentId, companyId: SCOPE.companyId, adapterType: type, config };
+  const value: Fixture = { root, cwd, vibeHome, operationalSource, extraSource, config, ctx };
+  return value;
+}
+
+function catalog(value: Fixture): CatalogEntry[] {
+  return value.config.paperclipRuntimeSkills ?? [];
+}
+
+function setCatalog(value: Fixture, entries: CatalogEntry[]): void {
+  value.config.paperclipRuntimeSkills = entries;
+}
+
+function catalogEntry(value: Fixture, key: string): CatalogEntry {
+  const entry = catalog(value).find((candidate) => candidate.key === key);
+  assert.ok(entry, `catalog entry ${key}`);
+  return entry;
+}
+
+function linkPath(value: Fixture, name: string): string {
+  return path.join(value.vibeHome, "skills", name);
+}
+
+function statePath(value: Fixture, scope: SkillSyncScope = SCOPE): string {
+  return skillLinksStatePath(value.vibeHome, scope);
+}
+
+async function readState(value: Fixture, scope: SkillSyncScope = SCOPE): Promise<SkillLinksState | null> {
+  const raw = await fs.readFile(statePath(value, scope), "utf8").catch(() => null);
+  return raw ? (JSON.parse(raw) as SkillLinksState) : null;
+}
+
+async function writeState(value: Fixture, state: SkillLinksState, scope: SkillSyncScope = SCOPE): Promise<void> {
+  const filePath = statePath(value, scope);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, JSON.stringify(state), "utf8");
+}
+
+/** Run-path sync with captured stderr warnings. */
+async function runSync(value: Fixture, scope: SkillSyncScope = SCOPE): Promise<string[]> {
+  const logs: string[] = [];
+  await syncSkillsForRun(value.config, async (stream, chunk) => {
+    if (stream === "stderr") logs.push(chunk);
+  }, scope);
+  return logs;
 }
 
 test("installs desired skills and removes only stale managed symlinks", async (t) => {
   const value = await fixture(t);
   const installed = await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
   assert.equal(installed.entries.find((entry) => entry.key === EXTRA_KEY)?.state, "installed");
-  assert.equal(await fs.readlink(path.join(value.vibeHome, "skills", "extra")), value.extraSource);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
   const cleared = await syncSkills(value.ctx, []);
   assert.equal(cleared.entries.find((entry) => entry.key === OPERATIONAL_KEY)?.state, "installed");
   assert.equal(cleared.entries.find((entry) => entry.key === EXTRA_KEY)?.state, "available");
-  await assert.rejects(fs.lstat(path.join(value.vibeHome, "skills", "extra")));
-  assert.equal(await fs.readlink(path.join(value.vibeHome, "skills", "paperclip")), value.operationalSource);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
   const listed = await listSkills(value.ctx);
   assert.equal(listed.mode, "persistent");
   assert.equal(listed.supported, true);
@@ -54,11 +127,476 @@ test("installs desired skills and removes only stale managed symlinks", async (t
 
 test("does not overwrite a conflicting user skill", async (t) => {
   const value = await fixture(t);
-  const target = path.join(value.vibeHome, "skills", "extra");
+  const target = linkPath(value, "extra");
   await fs.mkdir(target, { recursive: true });
   await fs.writeFile(path.join(target, "SKILL.md"), "user owned");
   const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
   assert.equal(snapshot.entries.find((entry) => entry.key === EXTRA_KEY)?.state, "external");
   assert.equal((await fs.lstat(target)).isSymbolicLink(), false);
   assert.equal(await fs.readFile(path.join(target, "SKILL.md"), "utf8"), "user owned");
+});
+
+test("removes managed links when the catalog becomes empty (issue repro)", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  setCatalog(value, []);
+  const cleared = await syncSkills(value.ctx, []);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  await assert.rejects(fs.lstat(linkPath(value, "paperclip")));
+  const state = await readState(value);
+  assert.deepEqual(state?.links, {});
+  assert.deepEqual(cleared.entries, []);
+});
+
+test("does not prune managed links when the catalog field is absent", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+  delete value.config.paperclipRuntimeSkills;
+  const snapshot = await syncSkills(value.ctx, []);
+  // Discovery finds no bundled skills here, but an absent field is not an
+  // authoritative empty catalog: nothing may be pruned.
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  const state = await readState(value);
+  assert.ok(state?.links.extra);
+  assert.ok(state?.links.paperclip);
+  // The snapshot still honors the records: managed, stale, not user-installed.
+  const extra = snapshot.entries.find((entry) => entry.runtimeName === "extra");
+  assert.equal(extra?.managed, true);
+  assert.equal(extra?.state, "stale");
+  assert.equal(extra?.key, EXTRA_KEY);
+});
+
+test("does not prune managed links when catalog entries are dropped as malformed", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "extra", source: "" }]);
+  const snapshot = await syncSkills(value.ctx, []);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  const state = await readState(value);
+  assert.ok(state?.links.extra);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("malformed")));
+});
+
+test("removes managed links on the run path even when the key is still desired", async (t) => {
+  const value = await fixture(t);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  setCatalog(value, []);
+  const logs = await runSync(value);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  await assert.rejects(fs.lstat(linkPath(value, "paperclip")));
+  assert.ok(logs.some((chunk) => chunk.includes("no longer in the Paperclip catalog")));
+  const state = await readState(value);
+  assert.deepEqual(state?.links, {});
+});
+
+test("preserves a user symlink that replaced a managed link removed from the catalog", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const userDir = await makeSource(value.root, "user-skill");
+  await fs.unlink(linkPath(value, "extra"));
+  await fs.symlink(userDir, linkPath(value, "extra"));
+  setCatalog(value, catalog(value).filter((entry) => entry.key !== EXTRA_KEY));
+  const snapshot = await syncSkills(value.ctx, []);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), userDir);
+  const state = await readState(value);
+  assert.equal(state?.links.extra, undefined);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("no longer matches its recorded source")));
+  assert.equal(snapshot.entries.find((entry) => entry.runtimeName === "extra")?.state, "external");
+});
+
+test("reports a single managed snapshot entry for a desired key absent from the catalog", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  setCatalog(value, []);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  const snapshot = await listSkills(value.ctx);
+  const matching = snapshot.entries.filter((entry) => entry.key === EXTRA_KEY);
+  assert.equal(matching.length, 1);
+  assert.equal(matching[0]?.runtimeName, "extra");
+  assert.equal(matching[0]?.managed, true);
+  assert.equal(matching[0]?.readOnly, false);
+  // The adapter-utils "desired but not available" warning is kept.
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("not available")));
+});
+
+test("repoints a managed link when the skill source changes", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const updated = await makeSource(value.root, "extra-v2");
+  catalogEntry(value, EXTRA_KEY).source = updated;
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), updated);
+  const state = await readState(value);
+  assert.equal(state?.links.extra?.source, updated);
+  assert.equal(state?.links.extra?.previousSource, undefined);
+  const entry = snapshot.entries.find((candidate) => candidate.key === EXTRA_KEY);
+  assert.equal(entry?.state, "installed");
+  assert.equal(entry?.managed, true);
+});
+
+test("completes a pending journaled repoint after a crash", async (t) => {
+  const value = await fixture(t);
+  const updated = await makeSource(value.root, "extra-v2");
+  await fs.mkdir(path.join(value.vibeHome, "skills"), { recursive: true });
+  await fs.symlink(value.extraSource, linkPath(value, "extra"));
+  await writeState(value, {
+    version: 1,
+    scope: "company-1/agent-1",
+    links: { extra: { key: EXTRA_KEY, source: updated, previousSource: value.extraSource } },
+  });
+  catalogEntry(value, EXTRA_KEY).source = updated;
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), updated);
+  const state = await readState(value);
+  assert.equal(state?.links.extra?.source, updated);
+  assert.equal(state?.links.extra?.previousSource, undefined);
+});
+
+test("resolves relative skill sources against the workspace cwd", async (t) => {
+  const value = await fixture(t);
+  const relative = await makeSource(value.cwd, "relative-extra");
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "extra", source: "relative-extra" }]);
+  const first = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), relative);
+  assert.equal(first.entries.find((entry) => entry.key === EXTRA_KEY)?.state, "installed");
+  // A second sync must not see a false conflict.
+  const second = await syncSkills(value.ctx, [EXTRA_KEY]);
+  const entry = second.entries.find((candidate) => candidate.key === EXTRA_KEY);
+  assert.equal(entry?.state, "installed");
+  assert.equal(entry?.managed, true);
+  assert.deepEqual(second.warnings, []);
+});
+
+test("keeps ownership evidence when a repoint fails and retries later", { skip: WIN32 }, async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const updated = await makeSource(value.root, "extra-v2");
+  const home = path.join(value.vibeHome, "skills");
+  await fs.chmod(home, 0o555);
+  try {
+    catalogEntry(value, EXTRA_KEY).source = updated;
+    const failed = await syncSkills(value.ctx, [EXTRA_KEY]);
+    assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+    const state = await readState(value);
+    assert.equal(state?.links.extra?.source, value.extraSource);
+    assert.equal(state?.links.extra?.previousSource, undefined);
+    assert.ok(failed.warnings.some((warning) => warning.includes("could not be updated")));
+  } finally {
+    await fs.chmod(home, 0o755);
+  }
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), updated);
+});
+
+test("keeps the record when a stale-link removal fails and retries later", { skip: WIN32 }, async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const home = path.join(value.vibeHome, "skills");
+  await fs.chmod(home, 0o555);
+  try {
+    const failed = await syncSkills(value.ctx, []);
+    assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+    const state = await readState(value);
+    assert.equal(state?.links.extra?.source, value.extraSource);
+    assert.ok(failed.warnings.some((warning) => warning.includes("Could not remove skill link")));
+  } finally {
+    await fs.chmod(home, 0o755);
+  }
+  await syncSkills(value.ctx, []);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  const cleared = await readState(value);
+  assert.equal(cleared?.links.extra, undefined);
+});
+
+test("repoints a managed link whose old source was deleted", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const updated = await makeSource(value.root, "extra-v2");
+  await fs.rm(value.extraSource, { recursive: true, force: true });
+  catalogEntry(value, EXTRA_KEY).source = updated;
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), updated);
+});
+
+test("does not repoint a user symlink that matches no record", async (t) => {
+  const value = await fixture(t);
+  const userDir = await makeSource(value.root, "user-skill");
+  await fs.mkdir(path.join(value.vibeHome, "skills"), { recursive: true });
+  await fs.symlink(userDir, linkPath(value, "extra"));
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), userDir);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("a different entry already exists")));
+  assert.equal(snapshot.entries.find((entry) => entry.key === EXTRA_KEY)?.state, "external");
+});
+
+test("preserves a user directory that replaced a managed link", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  await fs.unlink(linkPath(value, "extra"));
+  await fs.mkdir(linkPath(value, "extra"), { recursive: true });
+  await fs.writeFile(path.join(linkPath(value, "extra"), "SKILL.md"), "user owned");
+  setCatalog(value, catalog(value).filter((entry) => entry.key !== EXTRA_KEY));
+  const snapshot = await syncSkills(value.ctx, []);
+  assert.equal(await fs.readFile(path.join(linkPath(value, "extra"), "SKILL.md"), "utf8"), "user owned");
+  const state = await readState(value);
+  assert.equal(state?.links.extra, undefined);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("no longer matches its recorded source")));
+});
+
+test("preserves a managed link the user repointed elsewhere", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const userDir = await makeSource(value.root, "user-skill");
+  await fs.unlink(linkPath(value, "extra"));
+  await fs.symlink(userDir, linkPath(value, "extra"));
+  const snapshot = await syncSkills(value.ctx, []);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), userDir);
+  const state = await readState(value);
+  assert.equal(state?.links.extra, undefined);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("no longer matches its recorded source")));
+});
+
+test("ignores a corrupt state file and re-adopts matching links", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  await fs.writeFile(statePath(value), "not json{", "utf8");
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("corrupt")));
+  const state = await readState(value);
+  assert.equal(state?.links.extra?.source, value.extraSource);
+});
+
+test("drops unsafe runtime names from the state file", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const state = await readState(value);
+  assert.ok(state);
+  state.links["../evil"] = { key: "example/evil", source: value.extraSource };
+  await writeState(value, state);
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("unsafe")));
+  await assert.rejects(fs.lstat(path.join(value.vibeHome, "evil")));
+  await assert.rejects(fs.lstat(path.join(value.root, "evil")));
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+});
+
+test("dedupes case-variant runtime names, first entry wins", async (t) => {
+  const value = await fixture(t);
+  const first = await makeSource(value.root, "shared-one");
+  const second = await makeSource(value.root, "shared-two");
+  setCatalog(value, [
+    { key: "example/one", runtimeName: "Shared", source: first },
+    { key: "example/two", runtimeName: "shared", source: second },
+  ]);
+  const snapshot = await syncSkills(value.ctx, ["example/one", "example/two"]);
+  assert.equal(await fs.readlink(linkPath(value, "Shared")), first);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("example/one") && warning.includes("example/two")));
+  const state = await readState(value);
+  assert.equal(state?.links.Shared?.source, first);
+  assert.equal(state?.links.shared, undefined);
+});
+
+test("serializes concurrent UI and run-path syncs", async (t) => {
+  const value = await fixture(t);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  const logs: string[] = [];
+  await Promise.all([
+    syncSkills(value.ctx, [EXTRA_KEY]),
+    syncSkillsForRun(value.config, async (stream, chunk) => {
+      if (stream === "stderr") logs.push(chunk);
+    }, SCOPE),
+  ]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  const state = await readState(value);
+  assert.equal(state?.links.extra?.source, value.extraSource);
+  assert.equal(state?.links.paperclip?.source, value.operationalSource);
+});
+
+test("isolates state per agent sharing one vibeHome", async (t) => {
+  const value = await fixture(t);
+  const extraEntry = catalogEntry(value, EXTRA_KEY);
+  const operationalEntry = catalogEntry(value, OPERATIONAL_KEY);
+  const config1: FixtureConfig = { cwd: value.cwd, vibeHome: value.vibeHome, paperclipRuntimeSkills: [extraEntry] };
+  const config2: FixtureConfig = { cwd: value.cwd, vibeHome: value.vibeHome, paperclipRuntimeSkills: [operationalEntry] };
+  const ctx1: AdapterSkillContext = { agentId: "agent-1", companyId: "company-1", adapterType: type, config: config1 };
+  const ctx2: AdapterSkillContext = { agentId: "agent-2", companyId: "company-1", adapterType: type, config: config2 };
+  await syncSkills(ctx1, [EXTRA_KEY]);
+  await syncSkills(ctx2, [OPERATIONAL_KEY]);
+  const scope2: SkillSyncScope = { agentId: "agent-2", companyId: "company-1" };
+  const dir = path.join(value.vibeHome, "paperclip-skill-links");
+  assert.equal((await fs.readdir(dir)).length, 2);
+  config1.paperclipRuntimeSkills = [];
+  await syncSkills(ctx1, []);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  const state1 = await readState(value, SCOPE);
+  assert.deepEqual(state1?.links, {});
+  const state2 = await readState(value, scope2);
+  assert.equal(state2?.links.paperclip?.source, value.operationalSource);
+});
+
+test("pins pre-existing exact-match removal across agents sharing a vibeHome", async (t) => {
+  const value = await fixture(t);
+  const shared = await makeSource(value.root, "shared-source");
+  const entry: CatalogEntry = { key: "example/shared", runtimeName: "shared", source: shared };
+  const config1: FixtureConfig = { cwd: value.cwd, vibeHome: value.vibeHome, paperclipRuntimeSkills: [entry] };
+  const config2: FixtureConfig = { cwd: value.cwd, vibeHome: value.vibeHome, paperclipRuntimeSkills: [entry] };
+  const ctx1: AdapterSkillContext = { agentId: "agent-1", companyId: "company-1", adapterType: type, config: config1 };
+  const ctx2: AdapterSkillContext = { agentId: "agent-2", companyId: "company-1", adapterType: type, config: config2 };
+  await syncSkills(ctx1, ["example/shared"]);
+  assert.equal(await fs.readlink(linkPath(value, "shared")), shared);
+  // Agent 2 does not desire the skill: the pre-existing exact-match rule
+  // removes the link even though agent 1 owns the record. A dedicated
+  // vibeHome per agent is required for full isolation (see README).
+  await syncSkills(ctx2, []);
+  await assert.rejects(fs.lstat(linkPath(value, "shared")));
+});
+
+test("removes managed links whose source is marked missing", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  catalogEntry(value, EXTRA_KEY).sourceStatus = "missing";
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  const state = await readState(value);
+  assert.equal(state?.links.extra, undefined);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("source is missing; removed managed link")));
+});
+
+test("preserves user-replaced links whose source is marked missing", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const userDir = await makeSource(value.root, "user-skill");
+  await fs.unlink(linkPath(value, "extra"));
+  await fs.symlink(userDir, linkPath(value, "extra"));
+  catalogEntry(value, EXTRA_KEY).sourceStatus = "missing";
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), userDir);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("source is missing")));
+  const state = await readState(value);
+  assert.equal(state?.links.extra, undefined);
+});
+
+test("warns without failing when the state file cannot be written", { skip: WIN32 }, async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const updated = await makeSource(value.root, "extra-v2");
+  const stateDir = path.dirname(statePath(value));
+  await fs.chmod(stateDir, 0o555);
+  try {
+    catalogEntry(value, EXTRA_KEY).source = updated;
+    value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+    const logs = await runSync(value);
+    assert.equal(await fs.readlink(linkPath(value, "extra")), updated);
+    assert.ok(logs.some((chunk) => chunk.includes("Could not persist skill link state")));
+  } finally {
+    await fs.chmod(stateDir, 0o755);
+  }
+});
+
+test("logs skill warnings with the paperclip-skills prefix on the run path", async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "../evil", source: "/nonexistent" }]);
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.startsWith("[paperclip-skills] ") && chunk.includes("unsafe")));
+});
+
+test("disables state tracking for empty scope ids", async (t) => {
+  const value = await fixture(t);
+  const ctx: AdapterSkillContext = { agentId: "", companyId: "company-1", adapterType: type, config: value.config };
+  const snapshot = await syncSkills(ctx, [EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  await assert.rejects(fs.lstat(path.join(value.vibeHome, "paperclip-skill-links")));
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("tracking is disabled")));
+});
+
+test("uses fixed-length hash filenames for long scope ids", async (t) => {
+  const value = await fixture(t);
+  const scope: SkillSyncScope = { agentId: "x".repeat(500), companyId: "company-1" };
+  const ctx: AdapterSkillContext = { agentId: scope.agentId, companyId: scope.companyId, adapterType: type, config: value.config };
+  await syncSkills(ctx, [EXTRA_KEY]);
+  const files = await fs.readdir(path.join(value.vibeHome, "paperclip-skill-links"));
+  assert.equal(files.length, 1);
+  assert.equal(files[0]?.length, 32 + ".json".length);
+});
+
+test("separates state for case-variant scope ids", async (t) => {
+  const value = await fixture(t);
+  const lower: AdapterSkillContext = { agentId: "agent-1", companyId: "company-1", adapterType: type, config: value.config };
+  const upper: AdapterSkillContext = { agentId: "Agent-1", companyId: "company-1", adapterType: type, config: value.config };
+  await syncSkills(lower, [EXTRA_KEY]);
+  await syncSkills(upper, [EXTRA_KEY]);
+  const files = await fs.readdir(path.join(value.vibeHome, "paperclip-skill-links"));
+  assert.equal(files.length, 2);
+  assert.notEqual(files[0], files[1]);
+});
+
+test("drops an invalid previousSource field but keeps the record", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const state = await readState(value);
+  assert.ok(state);
+  const record = state.links.extra;
+  assert.ok(record);
+  await writeState(value, {
+    ...state,
+    links: { extra: { ...record, previousSource: "relative/path" } },
+  });
+  const snapshot = await syncSkills(value.ctx, [EXTRA_KEY]);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("invalid previous source")));
+  const entry = snapshot.entries.find((candidate) => candidate.key === EXTRA_KEY);
+  assert.equal(entry?.managed, true);
+  assert.equal(entry?.state, "installed");
+});
+
+test("fails the run path when a desired skill cannot be mounted", { skip: WIN32 }, async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [catalogEntry(value, EXTRA_KEY)]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  const home = path.join(value.vibeHome, "skills");
+  await fs.mkdir(home, { recursive: true });
+  await fs.chmod(home, 0o555);
+  try {
+    const logs: string[] = [];
+    await assert.rejects(
+      syncSkillsForRun(value.config, async (stream, chunk) => {
+        if (stream === "stderr") logs.push(chunk);
+      }, SCOPE),
+      (error: unknown) => error instanceof SkillMountError && error.message.includes(EXTRA_KEY),
+    );
+    assert.ok(logs.some((chunk) => chunk.includes("could not be mounted")));
+  } finally {
+    await fs.chmod(home, 0o755);
+  }
+});
+
+test("warns on non-operational conflict skips on the run path", async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [catalogEntry(value, EXTRA_KEY)]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await fs.mkdir(linkPath(value, "extra"), { recursive: true });
+  await fs.writeFile(path.join(linkPath(value, "extra"), "SKILL.md"), "user owned");
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.includes("a different entry already exists")));
+  assert.equal(await fs.readFile(path.join(linkPath(value, "extra"), "SKILL.md"), "utf8"), "user owned");
+});
+
+test("fails the run path when the operational skill is conflicted", async (t) => {
+  const value = await fixture(t);
+  setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY)]);
+  await fs.mkdir(linkPath(value, "paperclip"), { recursive: true });
+  const logs: string[] = [];
+  await assert.rejects(
+    syncSkillsForRun(value.config, async (stream, chunk) => {
+      if (stream === "stderr") logs.push(chunk);
+    }, SCOPE),
+    (error: unknown) => error instanceof SkillMountError && error.message.includes(OPERATIONAL_KEY),
+  );
+  assert.ok(logs.some((chunk) => chunk.includes("a different entry already exists")));
 });

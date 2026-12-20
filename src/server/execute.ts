@@ -348,7 +348,7 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
     cancellation.throwIfCancelled();
     await assertVibeSupport(config, env, ctx.runId, cancellation.wrapOnSpawn());
     cancellation.throwIfCancelled();
-    await syncSkillsForRun(ctx.config, ctx.onLog);
+    await syncSkillsForRun(ctx.config, ctx.onLog, { agentId: ctx.agent.id, companyId: ctx.agent.companyId });
     cancellation.throwIfCancelled();
     const stored = storedSession(ctx, config);
     previous = stored;

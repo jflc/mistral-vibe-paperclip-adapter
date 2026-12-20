@@ -33,4 +33,4 @@ Core fields:
 - env (object, optional): additional environment variables. Secrets must be secret references, never prompt text.
 - trustWorkspace (boolean, optional): pass --trust for this invocation, default true. Only enable for dedicated automation workspaces.
 
-Sessions are resumed only when both cwd and vibeHome match the stored session. Paperclip skills are symlinked into vibeHome/skills without overwriting conflicting user entries.`;
+Sessions are resumed only when both cwd and vibeHome match the stored session. Paperclip skills are symlinked into vibeHome/skills and reconciled from a per-agent state file: removed when they leave the catalog, repointed when their source changes, and never overwritten when a user-owned entry occupies the name. Use a dedicated vibeHome per agent for full skill isolation.`;
