@@ -1341,3 +1341,101 @@ test("does not blame disabled tracking for an installed skill with an unusable s
     (error: unknown) => error instanceof SkillMountError && !error.message.includes("tracking is disabled"),
   );
 });
+
+/** Make the first fs call matching `target` fail with EIO, then behave normally. */
+function failOnce(t: TestContext, method: "lstat" | "stat", target: string): void {
+  const original = fs[method].bind(fs) as (file: string) => Promise<unknown>;
+  let pending = true;
+  t.mock.method(fs, method, (async (file: string) => {
+    if (pending && file === target) {
+      pending = false;
+      throw Object.assign(new Error("EIO"), { code: "EIO" });
+    }
+    return original(file);
+  }) as typeof fs.lstat);
+}
+
+test("fails the run when cleanup breaks what a new mount resolves through", async (t) => {
+  // A rename of the same skill, and a fresh install of another one.
+  for (const key of [EXTRA_KEY, "example/other"]) {
+    const value = await fixture(t);
+    value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+    await runSync(value);
+    // The selected source is reached through a link that this sync prunes.
+    setCatalog(value, [{ key, runtimeName: "new", source: linkPath(value, "extra") }]);
+    value.config.paperclipSkillSync = { desiredSkills: [key] };
+    await assert.rejects(runSync(value), SkillMountError);
+    await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  }
+});
+
+test("fails the run when a kept operational link stops resolving after cleanup", async (t) => {
+  const value = await fixture(t);
+  const helper = { key: "example/helper", runtimeName: "helper", source: value.extraSource };
+  setCatalog(value, [helper, { key: OPERATIONAL_KEY, runtimeName: "old", source: linkPath(value, "helper") }]);
+  await syncSkills(value.ctx, ["example/helper"]);
+  setCatalog(value, [{ key: OPERATIONAL_KEY, runtimeName: "new", source: path.join(value.root, "never-created") }]);
+  value.config.paperclipSkillSync = { desiredSkills: [] };
+  await assert.rejects(runSync(value), SkillMountError);
+  await assert.rejects(fs.lstat(linkPath(value, "helper")));
+});
+
+test("does not prune a rename's old link after an indeterminate inspection", async (t) => {
+  for (const [method, file] of [["lstat", ""], ["stat", "SKILL.md"]] as const) {
+    const { value, v1, v2 } = await installAtOldName(t, EXTRA_KEY);
+    setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "new", source: v2 }]);
+    failOnce(t, method, path.join(linkPath(value, "old"), file));
+    await runSync(value);
+    t.mock.restoreAll();
+    assert.equal(await fs.readlink(linkPath(value, "old")), v1);
+  }
+});
+
+test("keeps the old operational link when the renamed skill's source is marked missing", async (t) => {
+  const { value, v1 } = await installAtOldName(t, OPERATIONAL_KEY);
+  setCatalog(value, [{ key: OPERATIONAL_KEY, runtimeName: "new", source: v1, sourceStatus: "missing" }]);
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.includes("running with the previous link old")));
+});
+
+test("keeps a journaled link when the skill it was mounted for has an unsafe name", async (t) => {
+  for (const name of ["shared", "gone"]) {
+    const value = await fixture(t);
+    setCatalog(value, [{ key: "example/a", runtimeName: name, source: value.extraSource }]);
+    await syncSkills(value.ctx, ["example/a"]);
+    const state = await readState(value);
+    assert.ok(state);
+    state.links[name] = { key: "example/b", source: path.join(value.root, "b"), previousSource: value.extraSource, previousKey: "example/a" };
+    await writeState(value, state);
+    setCatalog(value, [{ key: "example/a", runtimeName: "../bad", source: value.extraSource }]);
+    await syncSkills(value.ctx, []);
+    assert.equal(await fs.readlink(linkPath(value, name)), value.extraSource);
+  }
+});
+
+test("does not report a link as managed when its text cannot be re-read", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const readlink = fs.readlink.bind(fs) as (file: string) => Promise<string>;
+  let reads = 0;
+  // listSkills reads each link twice: adapter-utils first, then the adapter.
+  t.mock.method(fs, "readlink", (async (file: string) => {
+    if (file === linkPath(value, "extra") && ++reads === 2) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    return readlink(file);
+  }) as typeof fs.readlink);
+  const snapshot = await listSkills(value.ctx);
+  assert.equal(snapshot.entries.find((entry) => entry.runtimeName === "extra")?.state, "external");
+});
+
+test("reports a dangling state symlink only when the path is one", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  const readFile = fs.readFile.bind(fs) as (file: string, encoding: "utf8") => Promise<string>;
+  t.mock.method(fs, "readFile", (async (file: string, encoding: "utf8") => {
+    if (file === statePath(value)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    return readFile(file, encoding);
+  }) as typeof fs.readFile);
+  const snapshot = await listSkills(value.ctx);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("could not be read")));
+  assert.ok(!snapshot.warnings.some((warning) => warning.includes("symlink")));
+});

@@ -136,9 +136,14 @@ export async function loadSkillLinksState(vibeHome: string, scope: SkillSyncScop
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       // readFile follows symlinks, so a dangling one also reports ENOENT. Only
       // a missing directory entry means there is no state yet.
-      const absent = await fs.lstat(statePath).then(() => false, (cause: NodeJS.ErrnoException) => cause.code === "ENOENT");
-      if (absent) return { state: emptyState(scope), statePath, enabled: true, warnings };
-      return disabled("Skill link tracking is disabled because the state file is a symlink whose target is missing; it will not be overwritten.");
+      const found = await fs.lstat(statePath).then(
+        (stats) => (stats.isSymbolicLink() ? "symlink" : "other"),
+        (cause: NodeJS.ErrnoException) => (cause.code === "ENOENT" ? "absent" : "other"),
+      );
+      if (found === "absent") return { state: emptyState(scope), statePath, enabled: true, warnings };
+      if (found === "symlink") {
+        return disabled("Skill link tracking is disabled because the state file is a symlink whose target is missing; it will not be overwritten.");
+      }
     }
     return disabled(`Skill link tracking is disabled because the state file could not be read; it will not be overwritten: ${errorMessage(error)}`);
   }

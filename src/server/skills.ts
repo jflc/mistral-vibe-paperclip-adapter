@@ -496,6 +496,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   // desired check: run-cancellation behavior depends on that warning firing.
   // Unsafe names gate cleanup per key, never globally, so one odd name cannot
   // freeze every other skill's cleanup.
+  const desiredEntries: PaperclipSkillEntry[] = [];
   for (const entry of entries) {
     const { runtimeName: name, key } = entry;
     if (!SAFE_SKILL_NAME.test(name)) {
@@ -526,7 +527,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         continue;
       }
       if (isOwnedLink(live, record, entry.source)) {
-        if (hasUnsafeKey(loaded, key, record?.key)) {
+        if (hasUnsafeKey(loaded, key, record?.key, record?.previousKey)) {
           warnings.push(`Skill ${key} source is missing, but an unsafe catalog entry shares its key; keeping link ${name}.`);
           continue;
         }
@@ -549,6 +550,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     }
 
     if (isDesired) {
+      desiredEntries.push(entry);
       if (!live) {
         await install(entry, target, record);
         continue;
@@ -568,9 +570,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         // A directory, file or link that is not verifiably ours: never touched.
         warnOccupied(name, target);
         if (record) await relinquish(name, record);
-        continue;
       }
-      await requireMounted(entry, target);
       continue;
     }
 
@@ -580,7 +580,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       continue;
     }
     if (isOwnedLink(live, record, entry.source)) {
-      if (hasUnsafeKey(loaded, key, record?.key)) {
+      if (hasUnsafeKey(loaded, key, record?.key, record?.previousKey)) {
         warnings.push(`Stale skill link ${name} was kept because an unsafe catalog entry shares its key.`);
         continue;
       }
@@ -600,22 +600,32 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     if (record) await relinquish(name, record);
   }
 
+  /** True when the catalog still carries this desired skill but none of its names holds it. */
+  const awaitsMount = async (key: string): Promise<boolean> => {
+    const replacements = mountableEntries(loaded, key);
+    const mounted = await Promise.all(replacements.map((entry) =>
+      isMounted(path.join(skillsHome, entry.runtimeName), entry.key, state.links[entry.runtimeName])));
+    return replacements.length > 0 && !mounted.includes(true);
+  };
+
   // Renames: a desired skill that is mounted under no catalog name keeps its
   // working link under the previous one. Decided before pass 2 prunes, so it
-  // also holds when cleanup is disabled.
+  // also holds when cleanup is disabled. A link that cannot be inspected is
+  // held too: only a confirmed problem may authorize its removal.
   const kept = new Map<string, string>();
   for (const [name, record] of Object.entries(state.links)) {
     if (loaded.catalogNames.has(name.toLowerCase())) continue;
     const linkPath = path.join(skillsHome, name);
     const inspected = await inspectLiveTarget(linkPath);
-    if (inspected.status !== "present") continue;
+    if (inspected.status === "error") {
+      warnings.push(`Could not inspect skill link ${name}; keeping it and its record: ${inspected.message}`);
+      kept.set(name, record.key);
+      continue;
+    }
+    if (inspected.status === "absent") continue;
     const key = managedKeyOf(inspected.live, record);
-    if (key === null || !(await isMounted(linkPath, key, record))) continue;
-    const replacements = mountableEntries(loaded, key);
-    if (replacements.length === 0) continue;
-    const mounted = await Promise.all(replacements.map((entry) =>
-      isMounted(path.join(skillsHome, entry.runtimeName), entry.key, state.links[entry.runtimeName])));
-    if (!mounted.includes(true)) kept.set(name, key);
+    if (key === null || !(await awaitsMount(key))) continue;
+    if ((await skillDirectoryState(linkPath)) !== "unusable") kept.set(name, key);
   }
 
   // Pass 2 — recorded links whose runtime name left the catalog. An absent
@@ -626,7 +636,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   if (!cleanupDisabledReason) {
     for (const [name, record] of Object.entries(state.links)) {
       if (loaded.catalogNames.has(name.toLowerCase()) || kept.has(name)) continue;
-      if (hasUnsafeKey(loaded, record.key)) {
+      if (hasUnsafeKey(loaded, record.key, record.previousKey)) {
         warnings.push(`Skill link ${name} (key ${record.key}) was kept because an unsafe catalog entry shares its key.`);
         continue;
       }
@@ -665,11 +675,14 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     }
   }
 
-  // Verified again after pruning, which may have removed something a kept
-  // link resolves through.
+  // Mounts are judged after pruning, which may have removed something a link
+  // resolves through.
+  for (const entry of desiredEntries) {
+    await requireMounted(entry, path.join(skillsHome, entry.runtimeName));
+  }
   const retained = new Map<string, string>();
   for (const [name, key] of kept) {
-    if (!(await isMounted(path.join(skillsHome, name), key, state.links[name]))) continue;
+    if (!(await awaitsMount(key)) || !(await isMounted(path.join(skillsHome, name), key, state.links[name]))) continue;
     warnings.push(`Skill ${key} is not mounted under its new runtime name; keeping the previous link ${name}.`);
     retained.set(normalizedKey(key), name);
   }
@@ -689,14 +702,25 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
  * differs from the catalog selection.
  */
 async function usableSkillDirectory(targetPath: string): Promise<boolean> {
-  // stat follows symlinks, so a link chain is judged by what it ends at.
-  const directory = await fs.stat(targetPath).catch(() => null);
-  if (!directory?.isDirectory()) return false;
-  const skillMdPath = path.join(targetPath, "SKILL.md");
-  const skillMd = await fs.stat(skillMdPath).catch(() => null);
-  if (!skillMd?.isFile()) return false;
-  // stat alone does not check read permission: verify the file is readable.
-  return fs.access(skillMdPath, fsConstants.R_OK).then(() => true).catch(() => false);
+  return (await skillDirectoryState(targetPath)) === "usable";
+}
+
+/** Errors that show a path cannot be used; any other may be transient. */
+const UNUSABLE_CODES = new Set(["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "EPERM"]);
+
+/** As usableSkillDirectory, telling a confirmed problem from a failed inspection. */
+async function skillDirectoryState(targetPath: string): Promise<"usable" | "unusable" | "unknown"> {
+  try {
+    // stat follows symlinks, so a link chain is judged by what it ends at.
+    if (!(await fs.stat(targetPath)).isDirectory()) return "unusable";
+    const skillMdPath = path.join(targetPath, "SKILL.md");
+    if (!(await fs.stat(skillMdPath)).isFile()) return "unusable";
+    // stat alone does not check read permission: verify the file is readable.
+    await fs.access(skillMdPath, fsConstants.R_OK);
+    return "usable";
+  } catch (error) {
+    return UNUSABLE_CODES.has((error as NodeJS.ErrnoException).code ?? "") ? "unusable" : "unknown";
+  }
 }
 
 /**
@@ -835,14 +859,17 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
   return { ...base, entries: merged };
 }
 
-/** adapter-utils collapses ".." in link text; drop those targets so such a link never reads as managed. */
+/**
+ * adapter-utils collapses ".." in link text. Derive each target again from the
+ * raw text, so such a link (or one that cannot be re-read) never reads as managed.
+ */
 async function readComparableSkillTargets(skillsHome: string): Promise<Map<string, InstalledSkillTarget>> {
   const installed = await readInstalledSkillTargets(skillsHome);
   for (const [name, target] of installed) {
     if (target.kind !== "symlink") continue;
     const linkPath = path.join(skillsHome, name);
     const text = await fs.readlink(linkPath).catch(() => null);
-    if (text !== null && resolveLinkText(linkPath, text) === null) installed.set(name, { ...target, targetPath: null });
+    installed.set(name, { ...target, targetPath: text === null ? null : resolveLinkText(linkPath, text) });
   }
   return installed;
 }
