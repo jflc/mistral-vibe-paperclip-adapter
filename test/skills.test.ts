@@ -1103,6 +1103,16 @@ test("operational failure names the tracking-disabled cause when no link exists"
   await assert.rejects(fs.lstat(linkPath(value, "paperclip")));
 });
 
+/** An explicitly chosen skill installed at runtime name "old" from source "v1". */
+async function installAtOldName(t: TestContext, key: string) {
+  const value = await fixture(t);
+  const v1 = await makeSource(value.root, "v1");
+  setCatalog(value, [{ key, runtimeName: "old", source: v1 }]);
+  value.config.paperclipSkillSync = { desiredSkills: [key] };
+  await runSync(value);
+  return { value, v1, v2: path.join(value.root, "v2") };
+}
+
 test("fails the run when an installed explicit skill loses its source", async (t) => {
   for (const lost of ["", "SKILL.md"]) {
     const value = await fixture(t);
@@ -1161,6 +1171,82 @@ test("attributes a journaled cross-key link to the skill it was mounted for", as
   const logs: string[] = [];
   await assert.rejects(runSync(value, SCOPE, logs), SkillMountError);
   assert.ok(logs.some((chunk) => chunk.includes("still belongs to skill example/b")));
+});
+
+test("keeps the old link while a rename cannot be mounted, then removes it", async (t) => {
+  for (const key of [OPERATIONAL_KEY, EXTRA_KEY]) {
+    const { value, v1, v2 } = await installAtOldName(t, key);
+    setCatalog(value, [{ key, runtimeName: "new", source: v2 }]);
+    const logs = await runSync(value);
+    assert.equal(await fs.readlink(linkPath(value, "old")), v1);
+    assert.ok(logs.some((chunk) => chunk.includes("keeping the previous link old")));
+    const entry = (await listSkills(value.ctx)).entries.find((candidate) => candidate.runtimeName === "old");
+    assert.equal(entry?.state, "stale");
+    assert.equal(entry?.detail, "Managed link under a previous runtime name; kept until the skill is mounted at its new name.");
+    await makeSource(value.root, "v2");
+    const after = await runSync(value);
+    assert.equal(await fs.readlink(linkPath(value, "new")), v2);
+    await assert.rejects(fs.lstat(linkPath(value, "old")));
+    assert.ok(after.some((chunk) => chunk.includes("changed runtime name")));
+    assert.ok(!after.some((chunk) => chunk.includes("no longer in the Paperclip catalog")));
+  }
+});
+
+test("runs on the old operational link when a user directory occupies the new name", async (t) => {
+  const { value, v1 } = await installAtOldName(t, OPERATIONAL_KEY);
+  await fs.mkdir(linkPath(value, "new"));
+  setCatalog(value, [{ key: OPERATIONAL_KEY, runtimeName: "new", source: v1 }]);
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.includes("running with the previous link old")));
+  assert.equal((await fs.lstat(linkPath(value, "new"))).isDirectory(), true);
+});
+
+test("matches a renamed operational skill across key casing", async (t) => {
+  const { value, v1, v2 } = await installAtOldName(t, OPERATIONAL_KEY);
+  value.config.paperclipSkillSync = undefined;
+  setCatalog(value, [{ key: OPERATIONAL_KEY.toUpperCase(), runtimeName: "new", source: v2 }]);
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "old")), v1);
+});
+
+test("keeps the old operational link for a rename while cleanup is disabled", async (t) => {
+  const { value, v1, v2 } = await installAtOldName(t, OPERATIONAL_KEY);
+  setCatalog(value, [
+    { key: OPERATIONAL_KEY, runtimeName: "new", source: v2 },
+    { key: "example/malformed", runtimeName: "malformed", source: "" },
+  ]);
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.includes("running with the previous link old")));
+  assert.equal(await fs.readlink(linkPath(value, "old")), v1);
+});
+
+test("does not count another skill's link at the new name of a rename", async (t) => {
+  const value = await fixture(t);
+  const a = await makeSource(value.root, "a");
+  setCatalog(value, [
+    { key: "example/a", runtimeName: "old", source: a },
+    { key: "example/b", runtimeName: "new", source: value.extraSource },
+  ]);
+  await syncSkills(value.ctx, ["example/a", "example/b"]);
+  setCatalog(value, [{ key: "example/a", runtimeName: "new", source: path.join(value.root, "never-created") }]);
+  value.config.paperclipSkillSync = { desiredSkills: ["example/a"] };
+  await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "old")), a);
+});
+
+test("removes the old link and fails a rename when neither link is usable", async (t) => {
+  const { value, v1, v2 } = await installAtOldName(t, EXTRA_KEY);
+  await fs.rm(v1, { recursive: true });
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "new", source: v2 }]);
+  await assert.rejects(runSync(value), SkillMountError);
+  await assert.rejects(fs.lstat(linkPath(value, "old")));
+});
+
+test("removes the old link of a renamed skill whose source is marked missing", async (t) => {
+  const { value, v1 } = await installAtOldName(t, EXTRA_KEY);
+  setCatalog(value, [{ key: EXTRA_KEY, runtimeName: "new", source: v1, sourceStatus: "missing" }]);
+  await runSync(value);
+  await assert.rejects(fs.lstat(linkPath(value, "old")));
 });
 
 test("does not fail the run when a repoint cannot be verified", async (t) => {

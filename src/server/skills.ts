@@ -58,6 +58,8 @@ interface ApplyResult {
   mountFailedKeys: string[];
   /** The failed keys whose install was deferred because tracking is disabled. */
   trackingDeferredKeys: ReadonlySet<string>;
+  /** Normalized key to the previous runtime name whose link stands in for a rename that could not be mounted. */
+  retained: ReadonlyMap<string, string>;
 }
 
 interface LoadedSkills {
@@ -165,6 +167,15 @@ async function isMounted(linkPath: string, key: string, record: ManagedSkillLink
   if (inspected.status !== "present") return false;
   const owner = managedKeyOf(inspected.live, record);
   return owner !== null && sameKey(owner, key) && usableSkillDirectory(linkPath);
+}
+
+/** Catalog entries that carry a desired skill and could mount it, leaving out revoked ones. */
+function mountableEntries(loaded: LoadedSkills, key: string): PaperclipSkillEntry[] {
+  return loaded.entries.filter((entry) =>
+    sameKey(entry.key, key) &&
+    loaded.desiredKeys.has(entry.key) &&
+    SAFE_SKILL_NAME.test(entry.runtimeName) &&
+    (isOperationalKey(entry.key) || !isPaperclipSkillSourceMissing(entry)));
 }
 
 async function loadSkills(configValue: Record<string, unknown>, config: VibeAdapterConfig, scope: SkillSyncScope): Promise<LoadedSkills> {
@@ -574,14 +585,32 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     if (record) await relinquish(name, record);
   }
 
+  // Renames: a desired skill that is mounted under no catalog name keeps its
+  // working link under the previous one. Decided before pass 2 prunes, so it
+  // also holds when cleanup is disabled.
+  const kept = new Map<string, string>();
+  for (const [name, record] of Object.entries(state.links)) {
+    if (loaded.catalogNames.has(name.toLowerCase())) continue;
+    const linkPath = path.join(skillsHome, name);
+    const inspected = await inspectLiveTarget(linkPath);
+    if (inspected.status !== "present") continue;
+    const key = managedKeyOf(inspected.live, record);
+    if (key === null || !(await isMounted(linkPath, key, record))) continue;
+    const replacements = mountableEntries(loaded, key);
+    if (replacements.length === 0) continue;
+    const mounted = await Promise.all(replacements.map((entry) =>
+      isMounted(path.join(skillsHome, entry.runtimeName), entry.key, state.links[entry.runtimeName])));
+    if (!mounted.includes(true)) kept.set(name, key);
+  }
+
   // Pass 2 — recorded links whose runtime name left the catalog. An absent
   // field (discovery fallback) or malformed entries must never authorize
   // pruning. Records whose key is shared with an unsafe-named entry are kept.
   // Removals happen even when the key is still desired (revocation wins); a
-  // warning is emitted in that case.
+  // warning is emitted in that case. Links kept for a rename are skipped.
   if (!cleanupDisabledReason) {
     for (const [name, record] of Object.entries(state.links)) {
-      if (loaded.catalogNames.has(name.toLowerCase())) continue;
+      if (loaded.catalogNames.has(name.toLowerCase()) || kept.has(name)) continue;
       if (hasUnsafeKey(loaded, record.key)) {
         warnings.push(`Skill link ${name} (key ${record.key}) was kept because an unsafe catalog entry shares its key.`);
         continue;
@@ -606,7 +635,10 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         const removed = await removeVerifiedLink(target, live.targetPath);
         if (removed === "removed") {
           await setRecord(name, undefined);
-          if (desired.has(record.key)) {
+          const renamed = entries.some((entry) => desired.has(entry.key) && sameKey(entry.key, record.key));
+          if (renamed) {
+            warnings.push(`Skill ${record.key} changed runtime name; removed its managed link under the previous name ${name}.`);
+          } else if (desired.has(record.key)) {
             warnings.push(`Skill ${record.key} is no longer in the Paperclip catalog; removed its managed link ${name}.`);
           }
         } else if (removed === "reappeared") {
@@ -618,7 +650,21 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     }
   }
 
-  return { warnings, mountFailedKeys, trackingDeferredKeys };
+  // Verified again after pruning, which may have removed something a kept
+  // link resolves through.
+  const retained = new Map<string, string>();
+  for (const [name, key] of kept) {
+    if (!(await isMounted(path.join(skillsHome, name), key, state.links[name]))) continue;
+    warnings.push(`Skill ${key} is not mounted under its new runtime name; keeping the previous link ${name}.`);
+    retained.set(normalizedKey(key), name);
+  }
+
+  return {
+    warnings,
+    mountFailedKeys: mountFailedKeys.filter((key) => !retained.has(normalizedKey(key))),
+    trackingDeferredKeys,
+    retained,
+  };
 }
 
 /**
@@ -642,7 +688,8 @@ async function usableSkillDirectory(targetPath: string): Promise<boolean> {
  * Run-path post-condition (narrowed fail-fast policy): a desired, available
  * skill that failed to mount fails the run; the operational skill fails the
  * run only when no usable skill is mounted at its name after the install
- * attempt (a usable older version warns and runs). Discovery mode never fails
+ * attempt (a usable older version warns and runs) and no usable link under a
+ * previous runtime name stands in for it. Discovery mode never fails
  * a run — its catalog is not authoritative. An unsafe operational runtime
  * name keeps main's warn-and-run behavior rather than bricking every run.
  */
@@ -683,6 +730,14 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
       return null;
     }
   }
+  const previousName = applied.retained.get(normalizedKey(operational.key));
+  if (previousName !== undefined) {
+    const previousPath = path.join(loaded.skillsHome, previousName);
+    if (await isMounted(previousPath, operational.key, loaded.links.state.links[previousName])) {
+      warnings.push(`Operational skill ${operational.key} could not be mounted as ${operational.runtimeName}; running with the previous link ${previousName}.`);
+      return null;
+    }
+  }
   // When no link exists and tracking is disabled, the install was deferred
   // for that reason: name the cause and the repair.
   // A present-but-unusable entry (user directory, dangling link) fails for
@@ -708,7 +763,8 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
   for (const [name, record] of Object.entries(loaded.links.state.links)) {
     const live = installed.get(name);
     if (!live || live.kind !== "symlink" || !live.targetPath) continue;
-    if (!matchesRecord(live.targetPath, record)) continue;
+    const owner = managedKeyOf({ kind: "symlink", targetPath: live.targetPath }, record);
+    if (owner === null) continue;
     const index = entries.findIndex((entry) => entry.runtimeName === name);
     const current = index >= 0 ? entries[index] : undefined;
     if (!current) continue;
@@ -727,24 +783,31 @@ async function applyRecordOwnership(base: AdapterSkillSnapshot, loaded: LoadedSk
       };
       managedKeys.add(current.key);
     } else {
-      const stillDesired = loaded.desiredKeys.has(record.key);
+      const renamed = loaded.entries.some((entry) => sameKey(entry.key, owner));
+      const awaitingRename = mountableEntries(loaded, owner).length > 0;
+      const stillDesired = awaitingRename || loaded.desiredKeys.has(owner);
       const fate = loaded.cleanupDisabledReason
         ? "kept until an authoritative catalog sync"
-        : hasUnsafeKey(loaded, record.key)
+        : hasUnsafeKey(loaded, owner)
           ? "kept while an unsafe catalog entry shares its key"
-          : "removed on the next sync";
+          : awaitingRename
+            ? "kept until the skill is mounted at its new name"
+            : "removed on the next sync";
+      const subject = renamed
+        ? "Managed link under a previous runtime name"
+        : stillDesired
+          ? "Managed link for a desired skill that is no longer in the Paperclip catalog"
+          : "Managed link no longer in the Paperclip catalog";
       entries[index] = {
         ...current,
-        key: record.key,
+        key: owner,
         desired: stillDesired,
         managed: true,
         ...MANAGED_ORIGIN,
         state: "stale",
-        detail: stillDesired
-          ? `Managed link for a desired skill that is no longer in the Paperclip catalog; ${fate}.`
-          : `Managed link no longer in the Paperclip catalog; ${fate}.`,
+        detail: `${subject}; ${fate}.`,
       };
-      managedKeys.add(record.key);
+      managedKeys.add(owner);
     }
   }
 
