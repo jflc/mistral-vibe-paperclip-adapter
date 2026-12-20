@@ -397,11 +397,16 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     }
     await createLink(entry.source, target);
     const after = await inspectLiveTarget(target);
+    if (after.status === "error") {
+      // Indeterminate, as in install: keep the journal record.
+      warnings.push(`Skill ${entry.key} was updated but could not be verified; keeping its ownership record: ${after.message}`);
+      return;
+    }
     if (linksTo(after, entry.source)) {
       await setRecord(name, { key: entry.key, source: entry.source });
       return;
     }
-    if (after.status !== "present") {
+    if (after.status === "absent") {
       // Nothing mounted: a mount failure, not a mere update failure.
       warnings.push(`Skill ${entry.key} could not be updated to its new source and is now unmounted; the update will be retried on the next sync.`);
       mountFailedKeys.push(entry.key);

@@ -1103,6 +1103,33 @@ test("operational failure names the tracking-disabled cause when no link exists"
   await assert.rejects(fs.lstat(linkPath(value, "paperclip")));
 });
 
+test("does not fail the run when a repoint cannot be verified", async (t) => {
+  const value = await fixture(t);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await runSync(value);
+  const v2 = await makeSource(value.root, "extra-v2");
+  catalogEntry(value, EXTRA_KEY).source = v2;
+  const symlink = fs.symlink.bind(fs);
+  const lstat = fs.lstat.bind(fs);
+  // Fail only the inspection that follows the new link's creation.
+  let failNext = false;
+  t.mock.method(fs, "symlink", async (...args: Parameters<typeof fs.symlink>) => {
+    await symlink(...args);
+    failNext = true;
+  });
+  t.mock.method(fs, "lstat", (async (target: string) => {
+    if (failNext && target === linkPath(value, "extra")) {
+      failNext = false;
+      throw Object.assign(new Error("EIO"), { code: "EIO" });
+    }
+    return lstat(target);
+  }) as typeof fs.lstat);
+  const logs = await runSync(value);
+  assert.ok(logs.some((chunk) => chunk.includes("could not be verified")));
+  assert.equal(await fs.readlink(linkPath(value, "extra")), v2);
+  assert.equal((await readState(value))?.links.extra?.previousSource, value.extraSource);
+});
+
 test("disables tracking for a dangling state symlink without replacing it", async (t) => {
   const value = await fixture(t);
   await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
