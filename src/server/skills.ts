@@ -69,7 +69,6 @@ interface SkillEntry extends PaperclipSkillEntry {
 }
 
 interface LoadedSkills {
-  config: VibeAdapterConfig;
   entries: SkillEntry[];
   desiredSkills: string[];
   desiredKeys: ReadonlySet<string>;
@@ -91,13 +90,11 @@ interface LoadedSkills {
 }
 
 /**
- * Resolved link target for symlinks; the path itself otherwise. Null for a
- * symlink whose target cannot be compared lexically, which is never ours.
+ * What lives at a skill path. For a symlink, `live.targetPath` is the resolved
+ * link target, or null when it cannot be compared lexically (never ours).
  */
-type LiveTarget = InstalledSkillTarget;
-
 type Inspection =
-  | { status: "present"; live: LiveTarget }
+  | { status: "present"; live: InstalledSkillTarget }
   | { status: "absent" }
   | { status: "error"; message: string };
 
@@ -135,7 +132,7 @@ function resolveLinkText(linkPath: string, text: string): string | null {
  * "absent": any other error is indeterminate and must never be treated as
  * absence (that would destroy ownership evidence on transient failures).
  */
-async function inspectLiveTarget(target: string): Promise<Inspection> {
+async function inspectInstalledSkillTarget(target: string): Promise<Inspection> {
   let stat;
   try {
     stat = await fs.lstat(target);
@@ -163,26 +160,28 @@ function matchesRecord(targetPath: string | null, record: ManagedSkillLinkRecord
 }
 
 /** A symlink Paperclip may remove: it matches the record, or points exactly at the catalog source. */
-function isOwnedLink(live: LiveTarget, record: ManagedSkillLinkRecord | undefined, catalogSource: string | null): boolean {
+function isOwnedLink(live: InstalledSkillTarget, record: ManagedSkillLinkRecord | undefined, catalogSource: string | null): boolean {
   if (live.kind !== "symlink" || live.targetPath === null) return false;
   return matchesRecord(live.targetPath, record) || (catalogSource !== null && samePath(live.targetPath, catalogSource));
 }
 
+function liveLinksTo(live: InstalledSkillTarget, source: string | null): boolean {
+  return live.kind === "symlink" && source !== null && live.targetPath !== null && samePath(live.targetPath, source);
+}
+
 function linksTo(inspection: Inspection, source: string | null): boolean {
-  if (inspection.status !== "present" || inspection.live.kind !== "symlink") return false;
-  const { targetPath } = inspection.live;
-  return source !== null && targetPath !== null && samePath(targetPath, source);
+  return inspection.status === "present" && liveLinksTo(inspection.live, source);
 }
 
 /** The key a link was mounted for, or null when the record does not vouch for the link. */
-function managedKeyOf(live: LiveTarget, record: ManagedSkillLinkRecord | undefined): string | null {
+function managedKeyOf(live: InstalledSkillTarget, record: ManagedSkillLinkRecord | undefined): string | null {
   if (!record || live.kind !== "symlink" || !matchesRecord(live.targetPath, record)) return null;
-  return linksTo({ status: "present", live }, record.source) ? record.key : record.previousKey ?? record.key;
+  return liveLinksTo(live, record.source) ? record.key : record.previousKey ?? record.key;
 }
 
 /** True when the entry at linkPath is our link for this key and resolves to a usable skill. */
 async function isMounted(linkPath: string, key: string, record: ManagedSkillLinkRecord | undefined): Promise<boolean> {
-  const inspected = await inspectLiveTarget(linkPath);
+  const inspected = await inspectInstalledSkillTarget(linkPath);
   if (inspected.status !== "present") return false;
   const owner = managedKeyOf(inspected.live, record);
   return owner !== null && sameKey(owner, key) && usableSkillDirectory(linkPath);
@@ -221,9 +220,15 @@ async function loadSkills(configValue: Record<string, unknown>, config: VibeAdap
     isOperationalKey(entry.key) ? 3 : explicitDesiredKeys.has(entry.key) ? 2 : desiredKeys.has(entry.key) ? 1 : 0;
   const seen = new Map<string, SkillEntry>();
   const dropped: PaperclipSkillEntry[] = [];
+  const skillsHome = path.join(config.vibeHome, "skills");
   for (const raw of rawEntries) {
-    const mountSource = normalizeSkillSource(raw.source, config.cwd, String(configValue.cwd));
+    let mountSource = normalizeSkillSource(raw.source, config.cwd, String(configValue.cwd));
     if (!mountSource) warnings.push(`Skill ${raw.key} has an ambiguous source containing ".." and cannot be mounted from it.`);
+    else if (samePath(mountSource, path.join(skillsHome, raw.runtimeName))) {
+      // A link to its own path would replace the working link with a loop.
+      warnings.push(`Skill ${raw.key} has a source that is its own link and cannot be mounted from it.`);
+      mountSource = null;
+    }
     const entry: SkillEntry = { ...raw, source: mountSource ?? raw.source, mountSource };
     const folded = entry.runtimeName.toLowerCase();
     const existing = seen.get(folded);
@@ -264,11 +269,10 @@ async function loadSkills(configValue: Record<string, unknown>, config: VibeAdap
         ? "the catalog had malformed entries"
         : null;
   return {
-    config,
     entries,
     desiredSkills,
     desiredKeys,
-    skillsHome: path.join(config.vibeHome, "skills"),
+    skillsHome,
     catalogAuthoritative,
     catalogNames: new Set(seen.keys()),
     cleanupDisabledReason,
@@ -345,7 +349,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
    * confirmed gone before the caller drops the record.
    */
   const removeVerifiedLink = async (target: string, expectedTargetPath: string | null): Promise<"removed" | "failed" | "reappeared"> => {
-    const recheck = await inspectLiveTarget(target);
+    const recheck = await inspectInstalledSkillTarget(target);
     if (recheck.status === "error") {
       warnings.push(`Could not re-inspect a skill link before removal; keeping it and its record: ${recheck.message}`);
       return "failed";
@@ -353,7 +357,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     if (recheck.status === "absent") return "removed";
     if (!linksTo(recheck, expectedTargetPath)) return "reappeared";
     if (!(await unlink(target))) return "failed";
-    const after = await inspectLiveTarget(target);
+    const after = await inspectInstalledSkillTarget(target);
     if (after.status === "error") {
       warnings.push(`Could not confirm a skill link removal; keeping its record: ${after.message}`);
       return "failed";
@@ -391,7 +395,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       return fail(`Skill ${key} could not be mounted because its ownership record could not be saved.`);
     }
     await createLink(entry.mountSource, target);
-    const after = await inspectLiveTarget(target);
+    const after = await inspectInstalledSkillTarget(target);
     if (after.status === "error") {
       // Indeterminate: the link may be on disk. Keep the committed journal
       // record — never roll back on an inspection failure.
@@ -412,7 +416,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   const requireMounted = async (entry: PaperclipSkillEntry, target: string): Promise<void> => {
     const { key, runtimeName: name } = entry;
     if (isOperationalKey(key)) return;
-    const inspected = await inspectLiveTarget(target);
+    const inspected = await inspectInstalledSkillTarget(target);
     if (inspected.status === "error") {
       warnings.push(`Could not verify the mount for skill ${key} at ${name}: ${inspected.message}`);
       return;
@@ -464,7 +468,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       warnings.push(`Skill ${entry.key} could not be updated because its ownership record could not be saved; the existing link was kept.`);
       return;
     }
-    const recheck = await inspectLiveTarget(target);
+    const recheck = await inspectInstalledSkillTarget(target);
     if (recheck.status === "error") {
       warnings.push(`Skill ${entry.key} could not be updated because the entry could not be re-inspected; the existing link was kept.`);
       return;
@@ -479,7 +483,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       }
     }
     await createLink(entry.mountSource, target);
-    const after = await inspectLiveTarget(target);
+    const after = await inspectInstalledSkillTarget(target);
     if (after.status === "error") {
       // Indeterminate, as in install: keep the journal record.
       warnings.push(`Skill ${entry.key} was updated but could not be verified; keeping its ownership record: ${after.message}`);
@@ -522,7 +526,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     const target = path.join(skillsHome, name);
     const isDesired = desired.has(key);
     const record = state.links[name];
-    const inspected = await inspectLiveTarget(target);
+    const inspected = await inspectInstalledSkillTarget(target);
     if (inspected.status === "error") {
       warnings.push(`Could not inspect skill entry ${name}; leaving it and its record untouched: ${inspected.message}`);
       continue;
@@ -583,7 +587,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
       if (entry.mountSource && linksTo(inspected, entry.mountSource)) {
         // Already correct: upsert the record (adoption of pre-state-file
         // links, journal clearing after a crash).
-        if (!record || record.key !== key || record.source !== entry.mountSource || record.previousSource !== undefined) {
+        if (!record || record.key !== key || !samePath(record.source, entry.mountSource) || record.previousSource !== undefined) {
           await setRecord(name, { key, source: entry.mountSource });
         }
       } else if (record && owner !== null && live.targetPath !== null) {
@@ -641,7 +645,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
     const prior = reassigned.get(name);
     if (!prior && loaded.catalogNames.has(name.toLowerCase())) continue;
     const linkPath = path.join(skillsHome, name);
-    const inspected = await inspectLiveTarget(linkPath);
+    const inspected = await inspectInstalledSkillTarget(linkPath);
     if (inspected.status === "error") {
       warnings.push(`Could not inspect skill link ${name}; keeping it and its record: ${inspected.message}`);
       kept.add(name);
@@ -685,7 +689,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         continue;
       }
       const target = path.join(skillsHome, name);
-      const inspected = await inspectLiveTarget(target);
+      const inspected = await inspectInstalledSkillTarget(target);
       if (inspected.status === "error") {
         warnings.push(`Could not inspect skill link ${name}; keeping it and its record: ${inspected.message}`);
         continue;
@@ -730,7 +734,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   const retained = new Map<string, string>();
   for (const name of kept) {
     const linkPath = path.join(skillsHome, name);
-    const inspected = await inspectLiveTarget(linkPath);
+    const inspected = await inspectInstalledSkillTarget(linkPath);
     if (inspected.status !== "present") continue;
     // A journaled link may still point to the previous skill after an interrupted repoint.
     const key = managedKeyOf(inspected.live, state.links[name]);
@@ -805,7 +809,7 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
   if (!operational || !loaded.desiredKeys.has(operational.key)) return null;
   if (!SAFE_SKILL_NAME.test(operational.runtimeName)) return null;
   const linkPath = path.join(loaded.skillsHome, operational.runtimeName);
-  const inspected = await inspectLiveTarget(linkPath);
+  const inspected = await inspectInstalledSkillTarget(linkPath);
   if (inspected.status === "error") {
     return new SkillMountError(
       `The Paperclip operational skill (${PAPERCLIP_OPERATIONAL_SKILL_KEY}, runtime name "${operational.runtimeName}") could not be inspected; refusing to start the run without Paperclip API access.`,

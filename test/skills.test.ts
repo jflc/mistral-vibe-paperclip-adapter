@@ -1552,3 +1552,65 @@ test("rejects parent traversal in stored ownership evidence", async (t) => {
     assert.equal(await fs.readlink(linkPath(value, "old")), v1);
   }
 });
+
+test("does not let a trimmed stored source authorize removing a different user symlink", async (t) => {
+  const value = await fixture(t);
+  // A directory whose name ends in a space; the "/." keeps config trimming from eating it.
+  const spaced = await makeSource(value.root, "spaced ");
+  const trimmed = await makeSource(value.root, "spaced");
+  catalogEntry(value, EXTRA_KEY).source = `${spaced}/.`;
+  await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), spaced);
+  assert.equal((await readState(value))?.links.extra?.source, spaced);
+
+  // The user swaps in their own link to the similarly named directory.
+  await fs.rm(linkPath(value, "extra"));
+  await fs.symlink(trimmed, linkPath(value, "extra"), "dir");
+  setCatalog(value, []);
+  await syncSkills(value.ctx, []);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), trimmed);
+});
+
+test("keeps the genuine link when its stored source has surrounding whitespace", async (t) => {
+  const value = await fixture(t);
+  const spaced = await makeSource(value.root, "spaced ");
+  catalogEntry(value, EXTRA_KEY).source = `${spaced}/.`;
+  await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+  // Still desired and unchanged: the record must keep matching the link.
+  const state = await readState(value);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+  assert.deepEqual((await readState(value))?.links.extra, state?.links.extra);
+  // Revoking removes the genuine link, which the reloaded record must still own.
+  await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+});
+
+test("disables tracking for a state symlink to valid state without replacing it", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY]);
+  // Move the real state elsewhere and leave a user symlink to it in its place.
+  const real = path.join(value.root, "shared-state.json");
+  await fs.rename(statePath(value), real);
+  await fs.symlink(real, statePath(value));
+  const before = await fs.readFile(real, "utf8");
+
+  const snapshot = await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+
+  assert.equal((await fs.lstat(statePath(value))).isSymbolicLink(), true);
+  assert.equal(await fs.readFile(real, "utf8"), before);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("tracking is disabled")));
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+});
+
+test("keeps a working link when the selected source is the link's own path", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+
+  catalogEntry(value, EXTRA_KEY).source = linkPath(value, "extra");
+  const snapshot = await syncSkills(value.ctx, [OPERATIONAL_KEY, EXTRA_KEY]);
+
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  assert.equal((await readState(value))?.links.extra?.source, value.extraSource);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("its own link")));
+});

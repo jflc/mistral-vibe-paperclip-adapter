@@ -120,10 +120,12 @@ export function samePath(a: string, b: string): boolean {
  * so invalid records fail safe instead of matching unexpectedly.
  */
 function normalizeStoredSource(value: unknown): string | null {
+  // Never trim: the state file stores resolved paths, and a directory name can
+  // legitimately end in whitespace. Trimming would make a record match a
+  // different, user-owned link.
   if (typeof value !== "string" || !value.trim()) return null;
-  const trimmed = value.trim();
-  if (!path.isAbsolute(trimmed) || hasParentSegment(trimmed)) return null;
-  return path.resolve(trimmed);
+  if (!path.isAbsolute(value) || hasParentSegment(value)) return null;
+  return path.resolve(value);
 }
 
 export async function loadSkillLinksState(vibeHome: string, scope: SkillSyncScope): Promise<LoadedSkillLinksState> {
@@ -136,22 +138,24 @@ export async function loadSkillLinksState(vibeHome: string, scope: SkillSyncScop
   if (scopeError) return disabled(`Skill link tracking is disabled: ${scopeError}.`);
   const statePath = skillLinksStatePath(vibeHome, scope);
 
+  // The state file is replaced by rename on every write, which would destroy a
+  // user's symlink and leave its target stale, so never follow one.
+  const stateStats = await fs.lstat(statePath).then(
+    (stats) => stats,
+    (error: NodeJS.ErrnoException) => error,
+  );
+  if (stateStats instanceof Error) {
+    if (stateStats.code === "ENOENT") return { state: emptyState(scope), statePath, enabled: true, warnings };
+    return disabled(`Skill link tracking is disabled because the state file could not be read; it will not be overwritten: ${errorMessage(stateStats)}`);
+  }
+  if (stateStats.isSymbolicLink()) {
+    return disabled("Skill link tracking is disabled because the state file is a symlink; it will not be followed or overwritten.");
+  }
+
   let raw: string;
   try {
     raw = await fs.readFile(statePath, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      // readFile follows symlinks, so a dangling one also reports ENOENT. Only
-      // a missing directory entry means there is no state yet.
-      const found = await fs.lstat(statePath).then(
-        (stats) => (stats.isSymbolicLink() ? "symlink" : "other"),
-        (cause: NodeJS.ErrnoException) => (cause.code === "ENOENT" ? "absent" : "other"),
-      );
-      if (found === "absent") return { state: emptyState(scope), statePath, enabled: true, warnings };
-      if (found === "symlink") {
-        return disabled("Skill link tracking is disabled because the state file is a symlink whose target is missing; it will not be overwritten.");
-      }
-    }
     return disabled(`Skill link tracking is disabled because the state file could not be read; it will not be overwritten: ${errorMessage(error)}`);
   }
 
