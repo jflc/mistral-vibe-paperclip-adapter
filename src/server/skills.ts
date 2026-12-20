@@ -11,6 +11,7 @@ import {
   readInstalledSkillTargets,
   readPaperclipRuntimeSkillEntries,
   resolveLegacyPaperclipDesiredSkillNames,
+  resolvePaperclipDesiredSkillNames,
   writePaperclipSkillSyncPreference,
   type InstalledSkillTarget,
   type PaperclipSkillEntry,
@@ -65,6 +66,8 @@ interface LoadedSkills {
   config: VibeAdapterConfig;
   entries: PaperclipSkillEntry[];
   desiredSkills: string[];
+  /** Explicitly chosen keys only (paperclipSkillSync.desiredSkills). Just these can fail a run; the legacy resolver's force-desired keys (operational, feedback) warn only — the operational skill has its own check. */
+  explicitDesiredKeys: ReadonlySet<string>;
   skillsHome: string;
   /** True when paperclipRuntimeSkills is an explicit array (vs discovery). */
   catalogAuthoritative: boolean;
@@ -153,13 +156,21 @@ async function loadSkills(configValue: Record<string, unknown>, config: VibeAdap
     );
   }
   // Desired skills are resolved against the raw catalog so dedupe can
-  // prioritize them: operational key first, then desired, then first-listed.
+  // prioritize them (see the priority function below for the ranking).
   // A duplicate runtime name must never silently drop the desired or
   // operational entry.
   const desiredSkills = resolveLegacyPaperclipDesiredSkillNames(configValue, rawEntries);
   const desiredSet = new Set(desiredSkills);
+  // Only explicitly chosen keys can fail a run: the legacy resolver also
+  // force-desires the operational and feedback keys, which the user cannot
+  // deselect — their mount failures must warn, not brick every run.
+  const explicitDesiredKeys = new Set(resolvePaperclipDesiredSkillNames(configValue, rawEntries));
+  // Dedup priority: operational > explicitly chosen > force-desired > first-listed.
+  // An explicitly chosen skill must not lose its runtime name to a forced
+  // feedback skill listed earlier — that would drop the chosen key and fail
+  // the run, order-dependently (the round-5 brick via a different path).
   const priority = (entry: PaperclipSkillEntry): number =>
-    isOperationalKey(entry.key) ? 2 : desiredSet.has(entry.key) ? 1 : 0;
+    isOperationalKey(entry.key) ? 3 : explicitDesiredKeys.has(entry.key) ? 2 : desiredSet.has(entry.key) ? 1 : 0;
   const seen = new Map<string, PaperclipSkillEntry>();
   const entries: PaperclipSkillEntry[] = [];
   const dropped: PaperclipSkillEntry[] = [];
@@ -190,10 +201,11 @@ async function loadSkills(configValue: Record<string, unknown>, config: VibeAdap
     rawEntries.filter((entry) => !SAFE_SKILL_NAME.test(entry.runtimeName)).map((entry) => normalizedKey(entry.key)),
   );
   // A desired entry that lost dedup to a different key has no entry left to
-  // mount it; the run-path post-condition fails such runs (OQ1 letter).
+  // mount it; the run-path post-condition fails such runs (OQ1 letter) — but
+  // only for explicitly chosen keys (force-desired keys warn only).
   const keptKeys = new Set(entries.map((entry) => entry.key));
   const droppedDesiredKeys = dropped
-    .filter((entry) => desiredSet.has(entry.key) && !keptKeys.has(entry.key))
+    .filter((entry) => explicitDesiredKeys.has(entry.key) && !keptKeys.has(entry.key))
     .map((entry) => entry.key);
   const links = await loadSkillLinksState(config.vibeHome, scope);
   warnings.push(...links.warnings);
@@ -206,6 +218,7 @@ async function loadSkills(configValue: Record<string, unknown>, config: VibeAdap
     normalizationDrops,
     unsafeKeys,
     droppedDesiredKeys,
+    explicitDesiredKeys,
     links,
     warnings,
   };
@@ -223,6 +236,13 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   // key (keyHasUnsafeCatalogEntry), not globally: one unsafe name must not
   // freeze every other skill's cleanup (that would resurrect issue #10).
   const trustworthy = links.enabled && loaded.catalogAuthoritative && loaded.normalizationDrops === 0;
+  // The actual reason cleanup is disabled, for accurate warnings: tracking
+  // can be disabled while the catalog is authoritative, and vice versa.
+  const cleanupDisabledReason = !links.enabled
+    ? "ownership tracking is disabled"
+    : !loaded.catalogAuthoritative
+      ? "the catalog is not authoritative"
+      : "the catalog had malformed entries";
   let dirty = false;
 
   /**
@@ -309,7 +329,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
   const repoint = async (entry: PaperclipSkillEntry, target: string, live: LiveTarget, record: ManagedSkillLinkRecord): Promise<DesiredOutcome> => {
     const name = entry.runtimeName;
     if (!trustworthy) {
-      warnings.push(`Skill ${entry.key} was not updated because cleanup is disabled for this sync (catalog not authoritative); the existing link was kept.`);
+      warnings.push(`Skill ${entry.key} was not updated because cleanup is disabled for this sync (${cleanupDisabledReason}); the existing link was kept.`);
       return "update-failed";
     }
     if (keyHasUnsafeCatalogEntry(loaded, entry.key) || keyHasUnsafeCatalogEntry(loaded, record.key)) {
@@ -426,7 +446,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
           continue;
         }
         if (!trustworthy) {
-          warnings.push(`Skill ${key} source is missing, but cleanup is disabled for this sync (catalog not authoritative); keeping link ${name}.`);
+          warnings.push(`Skill ${key} source is missing, but cleanup is disabled for this sync (${cleanupDisabledReason}); keeping link ${name}.`);
           if (isDesired) outcomes.push({ key, runtimeName: name, outcome: "update-failed" });
           continue;
         }
@@ -551,7 +571,7 @@ async function applySkills(loaded: LoadedSkills): Promise<ApplyResult> {
         continue;
       }
       if (!trustworthy) {
-        warnings.push(`Stale skill link ${name} was kept because cleanup is disabled for this sync (catalog not authoritative).`);
+        warnings.push(`Stale skill link ${name} was kept because cleanup is disabled for this sync (${cleanupDisabledReason}).`);
         continue;
       }
       const removed = await removeVerifiedLink(target, live.targetPath as string);
@@ -658,9 +678,14 @@ async function usableSkillDirectory(targetPath: string): Promise<boolean> {
 async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResult, warnings: string[]): Promise<SkillMountError | null> {
   if (!loaded.catalogAuthoritative) return null;
   const desired = new Set(loaded.desiredSkills);
+  // Only explicitly chosen keys fail the run here; force-desired legacy keys
+  // (feedback skills) warn only, and the operational skill has its own check.
+  const trackingDisabledCause =
+    " because ownership tracking is disabled (the state file is unreadable, corrupt, or for a different scope; repair or remove it and retry)";
   for (const outcome of applied.outcomes) {
-    if (outcome.outcome === "mount-failed" && desired.has(outcome.key)) {
-      return new SkillMountError(`Paperclip skill ${outcome.key} could not be mounted; refusing to start the run without it.`);
+    if (outcome.outcome === "mount-failed" && loaded.explicitDesiredKeys.has(outcome.key)) {
+      const cause = loaded.links.enabled ? "" : trackingDisabledCause;
+      return new SkillMountError(`Paperclip skill ${outcome.key} could not be mounted${cause}; refusing to start the run without it.`);
     }
   }
   // A desired entry that lost runtime-name dedup to a different key has no
@@ -688,8 +713,13 @@ async function evaluateRunPostCondition(loaded: LoadedSkills, applied: ApplyResu
       return null;
     }
   }
+  // When no link exists and tracking is disabled, the install was deferred
+  // for that reason: name the cause and the repair (owner-chosen policy).
+  // A present-but-unusable entry (user directory, dangling link) fails for
+  // its own reason and gets no tracking cause.
+  const cause = !live && !loaded.links.enabled ? trackingDisabledCause : "";
   return new SkillMountError(
-    `The Paperclip operational skill (${PAPERCLIP_OPERATIONAL_SKILL_KEY}, runtime name "${operational.runtimeName}") is not mounted and usable; refusing to start the run without Paperclip API access.`,
+    `The Paperclip operational skill (${PAPERCLIP_OPERATIONAL_SKILL_KEY}, runtime name "${operational.runtimeName}") is not mounted and usable${cause}; refusing to start the run without Paperclip API access.`,
   );
 }
 

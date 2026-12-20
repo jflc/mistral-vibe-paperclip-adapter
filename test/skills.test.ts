@@ -1012,3 +1012,102 @@ test("does not fail the run when a dropped duplicate shares the winner's key", a
   await runSync(value);
   assert.equal(await fs.readlink(linkPath(value, "shared")), sourceA);
 });
+
+test("force-desired feedback skills warn instead of failing the run", async (t) => {
+  const value = await fixture(t);
+  const complainKey = "paperclipai/paperclip/complain";
+  // An unusable source that is NOT marked missing: a directory without SKILL.md.
+  const brokenSource = path.join(value.root, "complain-broken");
+  await fs.mkdir(brokenSource, { recursive: true });
+  setCatalog(value, [
+    { key: OPERATIONAL_KEY, runtimeName: "paperclip", source: value.operationalSource },
+    { key: complainKey, runtimeName: "complain", source: brokenSource },
+  ]);
+  // No explicit preference: the legacy resolver force-desires the operational
+  // and feedback keys. The broken feedback skill must warn, not brick runs.
+  const logs = await runSync(value);
+  assert.equal(await fs.readlink(linkPath(value, "paperclip")), value.operationalSource);
+  await assert.rejects(fs.lstat(linkPath(value, "complain")));
+  assert.ok(logs.some((chunk) => chunk.includes("selected source is not usable")));
+  // Explicitly choosing the same broken skill still fails the run (OQ1).
+  value.config.paperclipSkillSync = { desiredSkills: [complainKey] };
+  await assert.rejects(
+    syncSkillsForRun(value.config, async () => {}, SCOPE),
+    (error: unknown) => error instanceof SkillMountError && error.message.includes(complainKey),
+  );
+});
+
+test("names the tracking-disabled cause when a new explicit skill cannot be mounted", async (t) => {
+  const value = await fixture(t);
+  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
+  await fs.writeFile(statePath(value), "not json{", "utf8");
+  setCatalog(value, [catalogEntry(value, EXTRA_KEY)]);
+  value.config.paperclipSkillSync = { desiredSkills: [EXTRA_KEY] };
+  await assert.rejects(
+    syncSkillsForRun(value.config, async () => {}, SCOPE),
+    (error: unknown) =>
+      error instanceof SkillMountError &&
+      error.message.includes(EXTRA_KEY) &&
+      error.message.includes("ownership tracking is disabled"),
+  );
+  await assert.rejects(fs.lstat(linkPath(value, "extra")));
+  // Fail-closed: the corrupt file is still never overwritten.
+  assert.equal(await fs.readFile(statePath(value), "utf8"), "not json{");
+});
+
+test("cleanup-disabled warnings name the actual cause", async (t) => {
+  const value = await fixture(t);
+  await syncSkills(value.ctx, [EXTRA_KEY]);
+  // Corrupt the state file: tracking is disabled while the catalog stays
+  // authoritative, so warnings must not blame the catalog.
+  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
+  await fs.writeFile(statePath(value), "not json{", "utf8");
+  // Deselect the skill: the entry stays in the catalog but is not desired.
+  // The live link exact-matches the catalog source, so cleanup would run
+  // but for disabled tracking.
+  const snapshot = await syncSkills(value.ctx, []);
+  assert.equal(await fs.readlink(linkPath(value, "extra")), value.extraSource);
+  const warning = snapshot.warnings.find((candidate) => candidate.includes("cleanup is disabled"));
+  assert.ok(warning?.includes("ownership tracking is disabled"), JSON.stringify(snapshot.warnings));
+  assert.ok(!warning?.includes("catalog not authoritative"));
+});
+
+test("dedupe prefers an explicitly chosen skill over a forced one in either order", async (t) => {
+  const forcedKey = "paperclipai/paperclip/complain";
+  const chosenKey = "example/chosen";
+  for (const forcedFirst of [true, false]) {
+    const value = await fixture(t);
+    const forcedSource = await makeSource(value.root, "forced-shared");
+    const chosenSource = await makeSource(value.root, "chosen-shared");
+    const forcedEntry = { key: forcedKey, runtimeName: "shared", source: forcedSource };
+    const chosenEntry = { key: chosenKey, runtimeName: "shared", source: chosenSource };
+    // The operational entry must be present for the legacy resolver to force
+    // the feedback key into the desired set.
+    setCatalog(value, [
+      ...(forcedFirst ? [forcedEntry, chosenEntry] : [chosenEntry, forcedEntry]),
+      { key: OPERATIONAL_KEY, runtimeName: "paperclip", source: value.operationalSource },
+    ]);
+    value.config.paperclipSkillSync = { desiredSkills: [chosenKey] };
+    // Both orders must run and mount the explicitly chosen skill: a forced
+    // feedback skill listed first must not displace it (order-dependent brick).
+    await runSync(value);
+    assert.equal(await fs.readlink(linkPath(value, "shared")), chosenSource);
+  }
+});
+
+test("operational failure names the tracking-disabled cause when no link exists", async (t) => {
+  const value = await fixture(t);
+  await fs.mkdir(path.dirname(statePath(value)), { recursive: true });
+  await fs.writeFile(statePath(value), "not json{", "utf8");
+  setCatalog(value, [catalogEntry(value, OPERATIONAL_KEY)]);
+  // No explicit preference: the operational skill is force-desired and its
+  // install is deferred (tracking disabled), so the run fails — with the cause.
+  await assert.rejects(
+    syncSkillsForRun(value.config, async () => {}, SCOPE),
+    (error: unknown) =>
+      error instanceof SkillMountError &&
+      error.message.includes(OPERATIONAL_KEY) &&
+      error.message.includes("ownership tracking is disabled"),
+  );
+  await assert.rejects(fs.lstat(linkPath(value, "paperclip")));
+});
