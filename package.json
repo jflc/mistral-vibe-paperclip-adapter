@@ -41,7 +41,7 @@
     "@paperclipai/adapter-utils": "2026.1214.0"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
+    "@types/node": "^26.6.12",
     "tsx": "^4.20.0",
     "typescript": "^7.0.2"
   },
