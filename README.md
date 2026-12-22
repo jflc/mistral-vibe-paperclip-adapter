@@ -48,7 +48,7 @@ Optional fields include `model`, `agent`, `thinking`, `promptTemplate`, `maxPric
 
 ### Vibe home
 
-Each agent gets a dedicated Vibe home, which holds its credentials, session journals, settings and skill links. When `vibeHome` is unset, the adapter uses `<paperclip instance>/vibe-homes/<companyId>/<agentId>`. The instance directory is `$PAPERCLIP_HOME/instances/$PAPERCLIP_INSTANCE_ID` (default `~/.paperclip/instances/default`), so the home sits on Paperclip's persistent storage and is never nested in a shared Vibe home. The path depends only on the two ids, so an agent keeps it across heartbeats and no two agents share one. The adapter creates it with mode `0700` on first run and logs its path at the start of every run. If an id is not a safe directory name, the run fails with a configuration error asking you to set `vibeHome` explicitly.
+Each agent gets a dedicated Vibe home, which holds its credentials, session journals, settings and skill links. When `vibeHome` is unset, the adapter uses `<paperclip instance>/vibe-homes/<companyId>/<agentId>`. The instance directory is `$PAPERCLIP_HOME/instances/$PAPERCLIP_INSTANCE_ID` (default `~/.paperclip/instances/default`), so the home sits on Paperclip's persistent storage and is never nested in a shared Vibe home. The path depends only on the two ids, so an agent keeps it across heartbeats and no two agents share one. The adapter creates it with mode `0700` on first run (or first skill sync), tightens an existing one to `0700`, and logs its path at the start of every run. If an id is not a safe directory name, the run fails with a configuration error asking you to set `vibeHome` explicitly.
 
 The same path is used for CLI runs, skill management, and the environment test. The host's environment test does not name an agent, so with `vibeHome` unset it reports a warning (`vibe_home`) instead of checking authentication. Set `vibeHome` explicitly to have that test check a specific home.
 
@@ -62,7 +62,7 @@ VIBE_HOME=<paperclip instance>/vibe-homes/<companyId>/<agentId> vibe --setup
 
 #### Moving from the shared `~/.vibe`
 
-Earlier versions used `~/.vibe` when `vibeHome` was unset. After upgrading, an agent without `vibeHome` switches to its empty dedicated home. The adapter never moves, copies or deletes the shared home. Choose one of these for each agent:
+Earlier versions used `~/.vibe` when `vibeHome` was unset, and their config schema offered `~/.vibe` as the field default. An agent whose stored configuration already contains `vibeHome: ~/.vibe` keeps the shared home; clear the field to move it to a dedicated home. After upgrading, an agent without `vibeHome` switches to its empty dedicated home. The adapter never moves, copies or deletes the shared home. Choose one of these for each agent:
 
 - Keep using the shared home: set `vibeHome: ~/.vibe` (or the path you had). Sessions, credentials and skill links stay exactly as they are, and sessions keep resuming.
 - Move to a dedicated home: authenticate it (`vibe --setup` as above, or set `MISTRAL_API_KEY` through Paperclip secrets). Copy credentials yourself only if you want to reuse them (for example `.env` and `config.toml`).

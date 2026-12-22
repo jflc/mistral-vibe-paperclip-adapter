@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -21,6 +22,8 @@ export interface VibeAdapterConfig {
    * (environment tests without an agent id); run paths always have a scope.
    */
   vibeHome: string;
+  /** True when `vibeHome` is the agent's resolved default home, not a configured path. */
+  dedicatedHome: boolean;
   model: string;
   agent: string;
   thinking: string;
@@ -108,6 +111,20 @@ export function defaultVibeHome(scope: VibeHomeScope): string {
 }
 
 /**
+ * Creates the agent's default home, private to its owner: it holds credentials
+ * and session journals. A directory that already exists (a skill sync or
+ * `vibe --setup` can create it first, with the process umask) is tightened too.
+ * An explicitly configured home is never touched. Returns whether the config
+ * names a dedicated home.
+ */
+export async function ensureDedicatedVibeHome(config: Pick<VibeAdapterConfig, "vibeHome" | "dedicatedHome">): Promise<boolean> {
+  if (!config.dedicatedHome) return false;
+  await fs.mkdir(config.vibeHome, { recursive: true, mode: 0o700 });
+  await fs.chmod(config.vibeHome, 0o700).catch(() => {});
+  return true;
+}
+
+/**
  * `scope` is null only where the agent is unknown (environment tests); an
  * unset `vibeHome` then yields an empty `config.vibeHome` instead of a guess.
  */
@@ -123,6 +140,7 @@ export function readConfig(value: Record<string, unknown>, scope: VibeHomeScope 
     cwd: expandHome(cwd),
     command: asString(value.command, "vibe").trim() || "vibe",
     vibeHome: explicitHome ? expandHome(explicitHome) : scope ? defaultVibeHome(scope) : "",
+    dedicatedHome: !explicitHome && scope !== null,
     model: asString(value.model, "").trim(),
     agent: asString(value.agent, "").trim(),
     thinking: asString(value.thinking, "").trim(),

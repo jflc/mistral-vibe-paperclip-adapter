@@ -10,7 +10,7 @@ import { execute } from "../src/server/execute.js";
 import { buildEnvironment } from "../src/server/runtime.js";
 import { createSessionParams } from "../src/server/session.js";
 import { skillLinksStatePath } from "../src/server/skill-state.js";
-import { listSkills } from "../src/server/skills.js";
+import { listSkills, syncSkills } from "../src/server/skills.js";
 import { testEnvironment } from "../src/server/test.js";
 import { type } from "../src/metadata.js";
 
@@ -128,6 +128,36 @@ test("runs, skills and diagnostics share one default home that stays the same ac
   const runs = await captured(harness);
   assert.deepEqual(runs.map((run) => run.vibeHome), [home, home]);
   assert.equal(runs[1]?.args.includes("--resume"), true);
+});
+
+test("a skill sync before the first run creates the default home private to its owner", async (t) => {
+  const harness = await makeHarness(t);
+  await addSkill(harness);
+  const scope = { companyId: "company-s", agentId: "agent-s" };
+  const home = defaultVibeHome(scope);
+  await syncSkills(skillContext(harness, scope), ["example/extra"]);
+  assert.equal((await fs.stat(home)).mode & 0o777, 0o700);
+  assert.equal((await fs.stat(path.join(home, "skills"))).isDirectory(), true);
+});
+
+test("a default home that already exists with wider permissions is tightened on the next run", async (t) => {
+  const harness = await makeHarness(t);
+  const scope = { companyId: "company-p", agentId: "agent-p" };
+  const home = defaultVibeHome(scope);
+  await fs.mkdir(home, { recursive: true, mode: 0o755 });
+  await fs.chmod(home, 0o755);
+  const result = await execute(makeContext(harness, scope).ctx);
+  assert.equal(result.errorMessage, null);
+  assert.equal((await fs.stat(home)).mode & 0o777, 0o700);
+});
+
+test("an explicit vibeHome still runs when the ids could not form a default home", async (t) => {
+  const explicit = path.join(SANDBOX, "explicit-unsafe-ids");
+  const harness = await makeHarness(t, { vibeHome: explicit });
+  await fs.mkdir(explicit, { recursive: true });
+  const result = await execute(makeContext(harness, { companyId: "company-1", agentId: "../escape" }).ctx);
+  assert.equal(result.errorMessage, null);
+  assert.deepEqual((await captured(harness)).map((run) => run.vibeHome), [explicit]);
 });
 
 test("two agents never share a home, sessions, or skill links", async (t) => {

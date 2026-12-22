@@ -17,7 +17,7 @@ import {
   type PaperclipSkillEntry,
 } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
-import { readConfig, type VibeAdapterConfig } from "./config.js";
+import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "./config.js";
 import { withSkillSyncLock } from "./skill-lock.js";
 import {
   errorMessage,
@@ -1135,6 +1135,8 @@ export async function syncSkills(ctx: AdapterSkillContext, desiredSkills: string
   const configValue = writePaperclipSkillSyncPreference(ctx.config, desiredSkills);
   const scope: SkillSyncScope = { agentId: ctx.agentId, companyId: ctx.companyId };
   const config = readConfig(configValue, scope);
+  // Before the first run the skill sync would otherwise create the home itself, with the umask's mode.
+  await ensureDedicatedVibeHome(config);
   return withSkillSyncLock(config.vibeHome, async () => {
     const loaded = await loadSkills(configValue, config, scope);
     const applied = await applySkills(loaded);

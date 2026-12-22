@@ -8,7 +8,7 @@ import { asRecord } from "./parse.js";
  *
  * The state file lives outside `vibeHome/skills` (every dirent there is
  * reported as an installed skill) and is scoped per agent so agents sharing a
- * default `~/.vibe` never prune each other's records. It is treated as
+ * `vibeHome` never prune each other's records. It is treated as
  * untrusted, user-editable input: every record is validated on load and every
  * mutation is verified against the on-disk link before it is applied.
  *
