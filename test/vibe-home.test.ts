@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { after, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterSkillContext } from "@paperclipai/adapter-utils";
-import { defaultVibeHome, readConfig } from "../src/server/config.js";
+import { checkDedicatedVibeHome, defaultVibeHome, ensureDedicatedVibeHome, readConfig } from "../src/server/config.js";
 import { execute } from "../src/server/execute.js";
 import { buildEnvironment } from "../src/server/runtime.js";
 import { createSessionParams } from "../src/server/session.js";
@@ -92,6 +92,14 @@ test("rejects ids that cannot form a safe home directory", () => {
   for (const bad of ["", " ", "..", ".", "a/b", "a\\b", "../escape", ".hidden", "x".repeat(129)]) {
     assert.throws(() => defaultVibeHome({ companyId: SCOPE.companyId, agentId: bad }), /agentId is not a safe directory name/, bad);
     assert.throws(() => defaultVibeHome({ companyId: bad, agentId: SCOPE.agentId }), /companyId is not a safe directory name/, bad);
+  }
+});
+
+test("ids that are not strings cannot form a home directory", () => {
+  // The safe-name pattern coerces its input, so "undefined" and "42" would otherwise pass.
+  for (const bad of [undefined, null, 42, {}]) {
+    assert.throws(() => defaultVibeHome({ companyId: bad as unknown as string, agentId: SCOPE.agentId }), /companyId is not a safe directory name/);
+    assert.throws(() => defaultVibeHome({ companyId: SCOPE.companyId, agentId: bad as unknown as string }), /agentId is not a safe directory name/);
   }
 });
 
@@ -268,7 +276,8 @@ function isolateInstance(t: TestContext): string {
   const previous = process.env.PAPERCLIP_INSTANCE_ID;
   process.env.PAPERCLIP_INSTANCE_ID = `alias-${instanceCounter++}`;
   t.after(() => {
-    process.env.PAPERCLIP_INSTANCE_ID = previous;
+    if (previous === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
+    else process.env.PAPERCLIP_INSTANCE_ID = previous;
   });
   return path.join(process.env.PAPERCLIP_HOME as string, "instances", process.env.PAPERCLIP_INSTANCE_ID);
 }
@@ -392,4 +401,124 @@ test("a home that stays accessible after chmod is rejected", async (t) => {
   const result = await execute(makeContext(harness, scope).ctx);
   assert.match(result.errorMessage ?? "", /stayed that way after chmod 0700/);
   assert.equal((await captured(harness)).length, 0);
+});
+
+/** Makes `lstat` report another owner for exactly `target`, leaving everything else real. */
+function ownedByAnotherUser(t: TestContext, target: string): void {
+  const original = fs.lstat;
+  t.mock.method(fs, "lstat", async (file: string) => {
+    const info = await original(file);
+    return file === target ? Object.assign(Object.create(Object.getPrototypeOf(info)), info, { uid: info.uid + 1 }) : info;
+  });
+}
+
+test("a default home owned by another user is rejected even when it is private", async (t) => {
+  isolateInstance(t);
+  const harness = await makeHarness();
+  const scope = { companyId: "company-u", agentId: "agent-u" };
+  const home = defaultVibeHome(scope);
+  await fs.mkdir(home, { recursive: true, mode: 0o700 });
+  const chmod = t.mock.method(fs, "chmod");
+  ownedByAnotherUser(t, home);
+  const config = readConfig({ cwd: harness.cwd }, scope);
+  await assert.rejects(ensureDedicatedVibeHome(config), /Cannot use the dedicated Vibe home .*is owned by another user.*Set vibeHome explicitly/);
+  await assert.rejects(checkDedicatedVibeHome(config), /is owned by another user/);
+  const result = await execute(makeContext(harness, scope).ctx);
+  assert.equal(result.errorCode, "vibe_adapter_setup_error");
+  assert.match(result.errorMessage ?? "", /is owned by another user/);
+  assert.equal((await captured(harness)).length, 0);
+  assert.equal(chmod.mock.callCount(), 0);
+});
+
+test("a parent of the default home owned by another user is rejected", async (t) => {
+  isolateInstance(t);
+  const scope = { companyId: "company-v", agentId: "agent-v" };
+  const home = defaultVibeHome(scope);
+  await fs.mkdir(home, { recursive: true, mode: 0o700 });
+  for (const parent of [path.dirname(home), path.dirname(path.dirname(home))]) {
+    const config = readConfig({ cwd: "/w" }, scope);
+    t.mock.restoreAll();
+    ownedByAnotherUser(t, parent);
+    await assert.rejects(ensureDedicatedVibeHome(config), (error: Error) => error.message.includes(`${parent} is owned by another user`));
+    await assert.rejects(checkDedicatedVibeHome(config), /is owned by another user/);
+  }
+});
+
+test("parents of the default home that others can write to are tightened, and only by a run", async (t) => {
+  isolateInstance(t);
+  const scope = { companyId: "company-w", agentId: "agent-w" };
+  const home = defaultVibeHome(scope);
+  const parents = [path.dirname(path.dirname(home)), path.dirname(home)];
+  await fs.mkdir(home, { recursive: true, mode: 0o700 });
+  for (const parent of parents) await fs.chmod(parent, 0o777);
+  const config = readConfig({ cwd: "/w" }, scope);
+  // The read-only check inspects and changes nothing.
+  await checkDedicatedVibeHome(config);
+  for (const parent of parents) assert.equal((await fs.stat(parent)).mode & 0o777, 0o777);
+  assert.equal(await ensureDedicatedVibeHome(config), true);
+  for (const parent of parents) assert.equal((await fs.stat(parent)).mode & 0o022, 0);
+  assert.equal((await fs.stat(home)).mode & 0o777, 0o700);
+});
+
+test("a parent of the default home that cannot be made safe fails before anything is created", async (t) => {
+  isolateInstance(t);
+  const scope = { companyId: "company-x2", agentId: "agent-x2" };
+  const home = defaultVibeHome(scope);
+  await fs.mkdir(home, { recursive: true, mode: 0o700 });
+  await fs.chmod(path.dirname(home), 0o777);
+  const config = readConfig({ cwd: "/w" }, scope);
+  t.mock.method(fs, "chmod", async () => {
+    throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+  });
+  await assert.rejects(ensureDedicatedVibeHome(config), /is writable by other users and cannot be made private \(EPERM\)/);
+  t.mock.restoreAll();
+  t.mock.method(fs, "chmod", async () => {});
+  await assert.rejects(ensureDedicatedVibeHome(config), /is writable by other users and stayed that way after chmod/);
+});
+
+test("a home computed under another instance is never walked or created", async (t) => {
+  const instance = isolateInstance(t);
+  const config = readConfig({ cwd: "/w" }, { companyId: "company-r", agentId: "agent-r" });
+  // Restored by isolateInstance when the test ends.
+  process.env.PAPERCLIP_INSTANCE_ID = "alias-moved";
+  const moved = path.join(path.dirname(instance), "alias-moved");
+  await assert.rejects(ensureDedicatedVibeHome(config), /not inside the Paperclip instance directory/);
+  await assert.rejects(checkDedicatedVibeHome(config), /not inside the Paperclip instance directory/);
+  await assert.rejects(fs.lstat(moved));
+  await assert.rejects(fs.lstat(instance));
+});
+
+test("a regular file in place of a home directory is rejected, not replaced", async (t) => {
+  const instance = isolateInstance(t);
+  const scope = { companyId: "company-f", agentId: "agent-f" };
+  await fs.mkdir(path.join(instance, "vibe-homes"), { recursive: true });
+  await fs.writeFile(path.join(instance, "vibe-homes", scope.companyId), "not a directory");
+  const config = readConfig({ cwd: "/w" }, scope);
+  await assert.rejects(ensureDedicatedVibeHome(config), /is not a directory/);
+  await assert.rejects(checkDedicatedVibeHome(config), /is not a directory/);
+  assert.equal(await fs.readFile(path.join(instance, "vibe-homes", scope.companyId), "utf8"), "not a directory");
+});
+
+test("an instance directory that cannot be created is reported with guidance", async (t) => {
+  const blocker = path.join(SANDBOX, "blocker-file");
+  await fs.writeFile(blocker, "x");
+  const previous = process.env.PAPERCLIP_HOME as string;
+  process.env.PAPERCLIP_HOME = path.join(blocker, "paperclip");
+  t.after(() => {
+    process.env.PAPERCLIP_HOME = previous;
+  });
+  const config = readConfig({ cwd: "/w" }, SCOPE);
+  await assert.rejects(ensureDedicatedVibeHome(config), /Cannot use the dedicated Vibe home .*cannot be created.*Set vibeHome explicitly/);
+});
+
+test("an environment key makes the unresolved home informational, and a blank agent id counts as no agent", async () => {
+  const harness = await makeHarness();
+  for (const extra of [{}, { agentId: "  " }]) {
+    const input = { companyId: "company-1", adapterType: type, config: harness.config, ...extra };
+    const result = await testEnvironment(input);
+    assert.equal(result.status, "pass");
+    assert.equal(result.checks.find((entry) => entry.code === "config")?.level, "info");
+    assert.equal(result.checks.find((entry) => entry.code === "vibe_home")?.level, "info");
+    assert.equal(result.checks.find((entry) => entry.code === "auth")?.level, "info");
+  }
 });

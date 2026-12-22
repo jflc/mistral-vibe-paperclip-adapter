@@ -89,7 +89,8 @@ export interface VibeHomeScope {
 }
 
 function homeSegment(label: string, value: string): string {
-  if (!SAFE_PATH_SEGMENT.test(value)) {
+  // `test` coerces, so a missing id would otherwise become the directory "undefined".
+  if (typeof value !== "string" || !SAFE_PATH_SEGMENT.test(value)) {
     throw new Error(
       `Cannot resolve a dedicated Vibe home: ${label} is not a safe directory name. Set vibeHome explicitly.`,
     );
@@ -117,31 +118,61 @@ function homeError(home: string, reason: string): Error {
 
 /**
  * Walks `vibe-homes/<companyId>/<agentId>` below the Paperclip instance root
- * one component at a time and rejects anything that is not a plain directory.
- * A symlink there would alias this agent's home onto another agent's, or onto a
- * shared home, so its credentials, sessions and skill links would be shared.
- * Missing components are created `0700` when `create` is set, otherwise the
- * walk ends there. The instance root itself may be a symlink (a mount).
+ * one component at a time and rejects anything that is not a plain directory
+ * owned by this user. A symlink there would alias this agent's home onto
+ * another agent's, or onto a shared home, so its credentials, sessions and
+ * skill links would be shared; a directory owned by someone else lets that user
+ * read them or swap what the agent runs with. Missing components are created
+ * `0700` when `create` is set, otherwise the walk ends there. With `create`, a
+ * parent that group or others can write to is tightened, since they could
+ * rename the agent's directory after this check. The instance root itself may
+ * be a symlink (a mount) and is not inspected.
  */
 async function walkDedicatedHome(home: string, create: boolean): Promise<void> {
+  // The root is resolved again here, so a home computed under another root must not walk out of this one.
   const root = resolvePaperclipInstanceRootForAdapter();
-  if (create) await fs.mkdir(root, { recursive: true });
-  let current = root;
-  for (const segment of path.relative(root, home).split(path.sep)) {
-    current = path.join(current, segment);
-    let info = await fs.lstat(current).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return null;
-      throw homeError(home, `${current} cannot be inspected (${error.code ?? error.message})`);
+  const relative = path.relative(root, home);
+  const segments = relative.split(path.sep);
+  if (path.isAbsolute(relative) || segments.length !== 3 || segments.includes("..")) {
+    throw homeError(home, `it is not inside the Paperclip instance directory ${root}`);
+  }
+  if (create) {
+    await fs.mkdir(root, { recursive: true }).catch((error: NodeJS.ErrnoException) => {
+      throw homeError(home, `${root} cannot be created (${error.code ?? error.message})`);
     });
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const inspect = (target: string) =>
+    fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw homeError(home, `${target} cannot be inspected (${error.code ?? error.message})`);
+    });
+  let current = root;
+  for (const [index, segment] of segments.entries()) {
+    current = path.join(current, segment);
+    let info = await inspect(current);
     if (!info) {
       if (!create) return;
       await fs.mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "EEXIST") throw homeError(home, `${current} cannot be created (${error.code ?? error.message})`);
       });
-      info = await fs.lstat(current);
+      info = await inspect(current);
+      if (!info) throw homeError(home, `${current} disappeared while it was being created`);
     }
     if (!info.isDirectory()) {
       throw homeError(home, `${current} is ${info.isSymbolicLink() ? "a symbolic link" : "not a directory"}, which could share another home`);
+    }
+    if (uid === null) continue;
+    if (info.uid !== uid) throw homeError(home, `${current} is owned by another user (uid ${info.uid})`);
+    // The home itself is made private by the caller; only its parents are handled here.
+    if (create && index < segments.length - 1 && (info.mode & 0o022) !== 0) {
+      await fs.chmod(current, info.mode & 0o7777 & ~0o022).catch((error: NodeJS.ErrnoException) => {
+        throw homeError(home, `${current} is writable by other users and cannot be made private (${error.code ?? error.message})`);
+      });
+      const tightened = await inspect(current);
+      if (!tightened || (tightened.mode & 0o022) !== 0) {
+        throw homeError(home, `${current} is writable by other users and stayed that way after chmod`);
+      }
     }
   }
 }
@@ -155,9 +186,9 @@ export async function checkDedicatedVibeHome(config: DedicatedHomeConfig): Promi
  * Creates the agent's default home, private to its owner: it holds credentials
  * and session journals. A directory that already exists (a skill sync or
  * `vibe --setup` can create it first, with the process umask) is tightened too,
- * and a home that cannot be made private is an error, never silently shared.
- * An explicitly configured home is never touched. Returns whether the config
- * names a dedicated home.
+ * and a home that cannot be made private, or that another user owns, is an
+ * error, never silently shared. An explicitly configured home is never touched.
+ * Returns whether the config names a dedicated home.
  */
 export async function ensureDedicatedVibeHome(config: DedicatedHomeConfig): Promise<boolean> {
   if (!config.dedicatedHome) return false;

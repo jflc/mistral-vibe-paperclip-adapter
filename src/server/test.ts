@@ -34,7 +34,7 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
     // The host's environment test names no agent, so an unset vibeHome stays
     // unresolved here; a host that supplies agentId gets the run-time path.
     const agentId = (ctx as { agentId?: unknown }).agentId;
-    config = readConfig(ctx.config, typeof agentId === "string" ? { companyId: ctx.companyId, agentId } : null);
+    config = readConfig(ctx.config, typeof agentId === "string" && agentId.trim() ? { companyId: ctx.companyId, agentId } : null);
     checks.push({ code: "config", level: "info", message: "Adapter configuration is valid." });
   } catch (error) {
     checks.push({ code: "config", level: "error", message: error instanceof Error ? error.message : String(error) });
@@ -90,12 +90,19 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
   }
   const hasEnvironmentKey = Boolean(env.MISTRAL_API_KEY);
   if (!config.vibeHome) {
-    checks.push({
-      code: "vibe_home",
-      level: "warn",
-      message: "vibeHome is not set, so each agent uses its own dedicated Vibe home, resolved when it runs: <paperclip instance>/vibe-homes/<companyId>/<agentId>. Authentication there cannot be checked from this test.",
-      hint: "Authenticate each agent's home with VIBE_HOME=<path from the run log> vibe --setup, set MISTRAL_API_KEY through Paperclip secrets, or set vibeHome explicitly (for example ~/.vibe to keep using the shared home).",
-    });
+    // An environment key authenticates every agent's home, so only without one is there anything to warn about.
+    checks.push(hasEnvironmentKey
+      ? {
+        code: "vibe_home",
+        level: "info",
+        message: "vibeHome is not set, so each agent uses its own dedicated Vibe home, resolved when it runs: <paperclip instance>/vibe-homes/<companyId>/<agentId>. MISTRAL_API_KEY is set, so authentication does not depend on that home.",
+      }
+      : {
+        code: "vibe_home",
+        level: "warn",
+        message: "vibeHome is not set, so each agent uses its own dedicated Vibe home, resolved when it runs: <paperclip instance>/vibe-homes/<companyId>/<agentId>. Authentication there cannot be checked from this test.",
+        hint: "Authenticate each agent's home with VIBE_HOME=<path from the run log> vibe --setup, set MISTRAL_API_KEY through Paperclip secrets, or set vibeHome explicitly (for example ~/.vibe to keep using the shared home).",
+      });
   }
   const hasHomeAuth = config.vibeHome
     ? (await pathExists(path.join(config.vibeHome, ".env"))) || (await pathExists(path.join(config.vibeHome, "config.toml")))
