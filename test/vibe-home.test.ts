@@ -374,7 +374,6 @@ test("a home that cannot be made private fails the run before Vibe starts", asyn
   const home = defaultVibeHome(scope);
   await fs.mkdir(home, { recursive: true, mode: 0o755 });
   await fs.chmod(home, 0o755);
-  const original = fs.chmod;
   t.mock.method(fs, "chmod", async () => {
     throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
   });
@@ -385,7 +384,6 @@ test("a home that cannot be made private fails the run before Vibe starts", asyn
   await assert.rejects(fs.lstat(path.join(home, "skills")));
   await assert.rejects(syncSkills(skillContext(harness, scope), []), /cannot be made private/);
   t.mock.restoreAll();
-  assert.equal(fs.chmod, original);
   assert.equal((await execute(makeContext(harness, scope).ctx)).errorMessage, null);
   assert.equal((await fs.stat(home)).mode & 0o777, 0o700);
 });
