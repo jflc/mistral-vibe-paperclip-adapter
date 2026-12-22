@@ -506,7 +506,7 @@ test("an instance directory that cannot be created is reported with guidance", a
     process.env.PAPERCLIP_HOME = previous;
   });
   const config = readConfig({ cwd: "/w" }, SCOPE);
-  await assert.rejects(ensureDedicatedVibeHome(config), /Cannot use the dedicated Vibe home .*cannot be created.*Set vibeHome explicitly/);
+  await assert.rejects(ensureDedicatedVibeHome(config), /Cannot use the dedicated Vibe home .*cannot be (created|inspected).*Set vibeHome explicitly/);
 });
 
 test("an environment key makes the unresolved home informational, and a blank agent id counts as no agent", async () => {
@@ -519,4 +519,54 @@ test("an environment key makes the unresolved home informational, and a blank ag
     assert.equal(result.checks.find((entry) => entry.code === "vibe_home")?.level, "info");
     assert.equal(result.checks.find((entry) => entry.code === "auth")?.level, "info");
   }
+});
+
+test("a rejected default home changes no permissions, even below a writable parent", async (t) => {
+  isolateInstance(t);
+  const harness = await makeHarness();
+  await addSkill(harness);
+  const owner = { companyId: "company-x1", agentId: "agent-owner" };
+  const victim = { companyId: owner.companyId, agentId: "agent-victim" };
+  assert.equal((await execute(makeContext(harness, owner).ctx)).errorMessage, null);
+  const company = path.dirname(defaultVibeHome(owner));
+  const vibeHomes = path.dirname(company);
+  await fs.chmod(company, 0o777);
+  await fs.chmod(vibeHomes, 0o777);
+  const modes = async () => [company, vibeHomes, defaultVibeHome(owner)].map(async (dir) => (await fs.stat(dir)).mode & 0o777);
+  const before = await Promise.all(await modes());
+  // Alias: the victim's directory is a symlink to another agent's private home.
+  await fs.symlink(defaultVibeHome(owner), defaultVibeHome(victim));
+  const config = readConfig({ cwd: harness.cwd }, victim);
+  await assert.rejects(ensureDedicatedVibeHome(config), ALIAS_MESSAGE);
+  assert.match((await execute(makeContext(harness, victim).ctx)).errorMessage ?? "", ALIAS_MESSAGE);
+  await assert.rejects(syncSkills(skillContext(harness, victim), []), ALIAS_MESSAGE);
+  await assert.rejects(syncSkillsForRun(harness.config, async () => {}, victim), ALIAS_MESSAGE);
+  assert.deepEqual(await Promise.all(await modes()), before);
+});
+
+test("a rejected other-owner default home changes no parent permissions", async (t) => {
+  isolateInstance(t);
+  const scope = { companyId: "company-x2", agentId: "agent-x2" };
+  const home = defaultVibeHome(scope);
+  await fs.mkdir(home, { recursive: true, mode: 0o700 });
+  const parents = [path.dirname(path.dirname(home)), path.dirname(home)];
+  for (const parent of parents) await fs.chmod(parent, 0o777);
+  const chmod = t.mock.method(fs, "chmod");
+  ownedByAnotherUser(t, home);
+  await assert.rejects(ensureDedicatedVibeHome(readConfig({ cwd: "/w" }, scope)), /is owned by another user/);
+  assert.equal(chmod.mock.callCount(), 0);
+  for (const parent of parents) assert.equal((await fs.stat(parent)).mode & 0o777, 0o777);
+});
+
+test("a direct skill sync for a run creates an absent default home private", async () => {
+  const harness = await makeHarness();
+  await addSkill(harness);
+  const scope = { companyId: "company-x3", agentId: "agent-x3" };
+  const previous = process.umask(0o022);
+  try {
+    await syncSkillsForRun(harness.config, async () => {}, scope);
+  } finally {
+    process.umask(previous);
+  }
+  assert.equal((await fs.stat(defaultVibeHome(scope))).mode & 0o777, 0o700);
 });

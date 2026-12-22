@@ -1152,6 +1152,8 @@ export async function syncSkillsForRun(
   scope: SkillSyncScope,
 ): Promise<void> {
   const config = readConfig(configValue, scope);
+  // Skill sync would otherwise create an absent default home with the umask's mode.
+  await ensureDedicatedVibeHome(config);
   let warnings: string[] = [];
   const fatal = await withSkillSyncLock(config.vibeHome, async () => {
     const loaded = await loadSkills(configValue, config, scope);
