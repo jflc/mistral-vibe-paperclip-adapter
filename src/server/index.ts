@@ -15,7 +15,7 @@ const configSchema: AdapterConfigSchema = {
   fields: [
     { key: "cwd", label: "Working directory", type: "text", required: true, hint: "Absolute path to the dedicated automation workspace." },
     { key: "command", label: "Vibe executable", type: "text", default: "vibe" },
-    { key: "vibeHome", label: "Vibe home", type: "text", default: "~/.vibe", hint: "Use a dedicated directory per agent for session and skill isolation." },
+    { key: "vibeHome", label: "Vibe home", type: "text", hint: "Leave empty for a dedicated per-agent home under the Paperclip instance (vibe-homes/<companyId>/<agentId>). Set a path only to use an existing home, for example ~/.vibe." },
     { key: "model", label: "Model alias", type: "text", hint: "Leave empty to use Vibe's active model." },
     { key: "agent", label: "Agent profile", type: "text" },
     { key: "thinking", label: "Thinking level", type: "text", hint: "For example: low or high." },

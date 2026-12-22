@@ -14,7 +14,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
 import { createRunCancellation, RunCancelledError, type RunCancellation } from "./cancellation.js";
-import { readConfig, type VibeAdapterConfig } from "./config.js";
+import { defaultVibeHome, readConfig, type VibeAdapterConfig } from "./config.js";
 import { parseVibeExport, parseVibeStreamingOutput, type VibeExportMetadata } from "./parse.js";
 import {
   createAttemptOutputTap,
@@ -341,14 +341,20 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
 
   try {
     if (ctx.signal?.aborted) throw new RunCancelledError();
-    const config = readConfig(ctx.config);
+    const scope = { agentId: ctx.agent.id, companyId: ctx.agent.companyId };
+    const config = readConfig(ctx.config, scope);
     await ensureAbsoluteDirectory(config.cwd);
+    if (config.vibeHome === defaultVibeHome(scope)) {
+      // Private to the agent: it holds credentials and session journals.
+      await fs.mkdir(config.vibeHome, { recursive: true, mode: 0o700 });
+      await ctx.onLog("stderr", `[paperclip] Using dedicated Vibe home ${config.vibeHome}\n`);
+    }
     const env = buildEnvironment(ctx, config);
     cancellation = createRunCancellation(ctx, config.graceSec);
     cancellation.throwIfCancelled();
     await assertVibeSupport(config, env, ctx.runId, cancellation.wrapOnSpawn());
     cancellation.throwIfCancelled();
-    await syncSkillsForRun(ctx.config, ctx.onLog, { agentId: ctx.agent.id, companyId: ctx.agent.companyId });
+    await syncSkillsForRun(ctx.config, ctx.onLog, scope);
     cancellation.throwIfCancelled();
     const stored = storedSession(ctx, config);
     previous = stored;

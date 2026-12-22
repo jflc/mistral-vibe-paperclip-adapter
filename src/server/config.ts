@@ -1,6 +1,13 @@
 import os from "node:os";
 import path from "node:path";
-import { asBoolean, asNumber, asString, asStringArray, parseObject } from "@paperclipai/adapter-utils/server-utils";
+import {
+  asBoolean,
+  asNumber,
+  asString,
+  asStringArray,
+  parseObject,
+  resolvePaperclipInstanceRootForAdapter,
+} from "@paperclipai/adapter-utils/server-utils";
 
 export const APPROVAL_POLICIES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const;
 export type ApprovalPolicy = (typeof APPROVAL_POLICIES)[number];
@@ -8,6 +15,11 @@ export type ApprovalPolicy = (typeof APPROVAL_POLICIES)[number];
 export interface VibeAdapterConfig {
   cwd: string;
   command: string;
+  /**
+   * The Vibe home for CLI runs, readiness diagnostics and skill management.
+   * Empty only when `readConfig` is given no scope and no home is configured
+   * (environment tests without an agent id); run paths always have a scope.
+   */
   vibeHome: string;
   model: string;
   agent: string;
@@ -66,17 +78,51 @@ function readEnv(value: unknown): Record<string, string> {
   return output;
 }
 
-export function readConfig(value: Record<string, unknown>): VibeAdapterConfig {
+/** The agent a Vibe home belongs to. */
+export interface VibeHomeScope {
+  companyId: string;
+  agentId: string;
+}
+
+const HOME_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function homeSegment(label: string, value: string): string {
+  if (!HOME_SEGMENT.test(value)) {
+    throw new Error(
+      `Cannot resolve a dedicated Vibe home: ${label} is not a safe directory name. Set vibeHome explicitly.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * The dedicated default home of an agent, outside any shared Vibe home:
+ * `<paperclip instance>/vibe-homes/<companyId>/<agentId>`. Ids are used
+ * verbatim and must be safe single path segments, so distinct agents get
+ * distinct paths and an id can never traverse out of the directory.
+ */
+export function defaultVibeHome(scope: VibeHomeScope): string {
+  const company = homeSegment("companyId", scope.companyId);
+  const agent = homeSegment("agentId", scope.agentId);
+  return path.join(resolvePaperclipInstanceRootForAdapter(), "vibe-homes", company, agent);
+}
+
+/**
+ * `scope` is null only where the agent is unknown (environment tests); an
+ * unset `vibeHome` then yields an empty `config.vibeHome` instead of a guess.
+ */
+export function readConfig(value: Record<string, unknown>, scope: VibeHomeScope | null): VibeAdapterConfig {
   const cwd = asString(value.cwd, "").trim();
   if (!cwd) throw new Error("cwd is required");
   const approvalPolicy = asString(value.approvalPolicy, "accept-edits") as ApprovalPolicy;
   if (!APPROVAL_POLICIES.includes(approvalPolicy)) {
     throw new Error(`approvalPolicy must be one of: ${APPROVAL_POLICIES.join(", ")}`);
   }
+  const explicitHome = asString(value.vibeHome, "").trim();
   return {
     cwd: expandHome(cwd),
     command: asString(value.command, "vibe").trim() || "vibe",
-    vibeHome: expandHome(asString(value.vibeHome, "~/.vibe").trim() || "~/.vibe"),
+    vibeHome: explicitHome ? expandHome(explicitHome) : scope ? defaultVibeHome(scope) : "",
     model: asString(value.model, "").trim(),
     agent: asString(value.agent, "").trim(),
     thinking: asString(value.thinking, "").trim(),

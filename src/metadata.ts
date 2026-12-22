@@ -17,7 +17,7 @@ Don't use when:
 Core fields:
 - cwd (string, required): absolute working directory for the Vibe process.
 - command (string, optional): Vibe executable, default "vibe".
-- vibeHome (string, optional): Vibe home directory, default "~/.vibe". Use a dedicated directory per agent for session and skill isolation.
+- vibeHome (string, optional): Vibe home directory. Unset (default) gives each agent its own dedicated home under the Paperclip instance (vibe-homes/<companyId>/<agentId>). Set it only to use an existing home, for example ~/.vibe; agents sharing a home share sessions and skill links.
 - model (string, optional): Vibe model alias. Leave empty to use Vibe's active model.
 - agent (string, optional): Vibe agent profile name.
 - thinking (string, optional): Vibe thinking level, such as "low" or "high".
@@ -33,4 +33,4 @@ Core fields:
 - env (object, optional): additional environment variables. Secrets must be secret references, never prompt text.
 - trustWorkspace (boolean, optional): pass --trust for this invocation, default true. Only enable for dedicated automation workspaces.
 
-Sessions are resumed only when both cwd and vibeHome match the stored session. Paperclip skills are symlinked into vibeHome/skills and reconciled from a per-agent state file: removed when they leave the catalog, repointed when their source changes, and never overwritten when a user-owned entry occupies the name. Use a dedicated vibeHome per agent for full skill isolation.`;
+Sessions are resumed only when both cwd and vibeHome match the stored session. Paperclip skills are symlinked into vibeHome/skills and reconciled from a per-agent state file: removed when they leave the catalog, repointed when their source changes, and never overwritten when a user-owned entry occupies the name. Leave vibeHome unset for a dedicated per-agent home.`;

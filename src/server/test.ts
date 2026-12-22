@@ -31,7 +31,10 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
   }
   let config: ReturnType<typeof readConfig>;
   try {
-    config = readConfig(ctx.config);
+    // The host's environment test names no agent, so an unset vibeHome stays
+    // unresolved here; a host that supplies agentId gets the run-time path.
+    const agentId = (ctx as { agentId?: unknown }).agentId;
+    config = readConfig(ctx.config, typeof agentId === "string" ? { companyId: ctx.companyId, agentId } : null);
     checks.push({ code: "config", level: "info", message: "Adapter configuration is valid." });
   } catch (error) {
     checks.push({ code: "config", level: "error", message: error instanceof Error ? error.message : String(error) });
@@ -80,11 +83,19 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
     });
   }
   const hasEnvironmentKey = Boolean(env.MISTRAL_API_KEY);
-  const hasDotEnv = await pathExists(path.join(config.vibeHome, ".env"));
-  const hasConfig = await pathExists(path.join(config.vibeHome, "config.toml"));
+  const hasDotEnv = config.vibeHome ? await pathExists(path.join(config.vibeHome, ".env")) : false;
+  const hasConfig = config.vibeHome ? await pathExists(path.join(config.vibeHome, "config.toml")) : false;
+  if (!config.vibeHome) {
+    checks.push({
+      code: "vibe_home",
+      level: "warn",
+      message: "vibeHome is not set, so each agent uses its own dedicated Vibe home, resolved when it runs: <paperclip instance>/vibe-homes/<companyId>/<agentId>. Authentication there cannot be checked from this test.",
+      hint: "Authenticate each agent's home with VIBE_HOME=<path from the run log> vibe --setup, set MISTRAL_API_KEY through Paperclip secrets, or set vibeHome explicitly (for example ~/.vibe to keep using the shared home).",
+    });
+  }
   if (hasEnvironmentKey || hasDotEnv || hasConfig) {
     checks.push({ code: "auth", level: "info", message: "Vibe authentication configuration is present; Vibe will validate it when a run starts." });
-  } else {
+  } else if (config.vibeHome) {
     checks.push({ code: "auth", level: "warn", message: "No MISTRAL_API_KEY, vibeHome/.env, or vibeHome/config.toml was found.", hint: "Authenticate with Vibe, configure another supported provider, or set MISTRAL_API_KEY through Paperclip secrets." });
   }
   if (config.approvalPolicy === "auto-approve") {

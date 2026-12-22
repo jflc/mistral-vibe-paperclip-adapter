@@ -43,7 +43,10 @@ export function buildEnvironment(ctx: AdapterExecutionContext, config: VibeAdapt
     : null;
   if (issueIds) env.PAPERCLIP_LINKED_ISSUE_IDS = issueIds;
   if (ctx.authToken) env.PAPERCLIP_API_KEY = ctx.authToken;
-  env.VIBE_HOME = config.vibeHome;
+  // Without a resolved home (environment test with an unknown agent) Vibe's
+  // own default applies; never inherit a shared home from the host process.
+  if (config.vibeHome) env.VIBE_HOME = config.vibeHome;
+  else delete env.VIBE_HOME;
   const withPath = ensurePathInEnv(env);
   return Object.fromEntries(Object.entries(withPath).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
 }

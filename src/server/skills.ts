@@ -1123,8 +1123,8 @@ async function confirmInstalledRows(base: AdapterSkillSnapshot, skillsHome: stri
 }
 
 export async function listSkills(ctx: AdapterSkillContext): Promise<AdapterSkillSnapshot> {
-  const config = readConfig(ctx.config);
   const scope: SkillSyncScope = { agentId: ctx.agentId, companyId: ctx.companyId };
+  const config = readConfig(ctx.config, scope);
   return withSkillSyncLock(config.vibeHome, async () => {
     const loaded = await loadSkills(ctx.config, config, scope);
     return snapshot(loaded, []);
@@ -1133,8 +1133,8 @@ export async function listSkills(ctx: AdapterSkillContext): Promise<AdapterSkill
 
 export async function syncSkills(ctx: AdapterSkillContext, desiredSkills: string[]): Promise<AdapterSkillSnapshot> {
   const configValue = writePaperclipSkillSyncPreference(ctx.config, desiredSkills);
-  const config = readConfig(configValue);
   const scope: SkillSyncScope = { agentId: ctx.agentId, companyId: ctx.companyId };
+  const config = readConfig(configValue, scope);
   return withSkillSyncLock(config.vibeHome, async () => {
     const loaded = await loadSkills(configValue, config, scope);
     const applied = await applySkills(loaded);
@@ -1147,7 +1147,7 @@ export async function syncSkillsForRun(
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
   scope: SkillSyncScope,
 ): Promise<void> {
-  const config = readConfig(configValue);
+  const config = readConfig(configValue, scope);
   let warnings: string[] = [];
   const fatal = await withSkillSyncLock(config.vibeHome, async () => {
     const loaded = await loadSkills(configValue, config, scope);
