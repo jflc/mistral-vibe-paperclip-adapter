@@ -17,7 +17,7 @@ import {
   type PaperclipSkillEntry,
 } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
-import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "./config.js";
+import { checkDedicatedVibeHome, ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "./config.js";
 import { withSkillSyncLock } from "./skill-lock.js";
 import {
   errorMessage,
@@ -199,6 +199,8 @@ function mountableEntries(loaded: LoadedSkills, key: string): PaperclipSkillEntr
 }
 
 async function loadSkills(configValue: Record<string, unknown>, config: VibeAdapterConfig, scope: SkillSyncScope): Promise<LoadedSkills> {
+  // Before any state is read or any link is reconciled in a possibly aliased home.
+  await checkDedicatedVibeHome(config);
   const warnings: string[] = [];
   const rawEntries = await readPaperclipRuntimeSkillEntries(configValue, PACKAGE_ROOT);
   const rawCatalog = configValue.paperclipRuntimeSkills;

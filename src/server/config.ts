@@ -109,17 +109,67 @@ export function defaultVibeHome(scope: VibeHomeScope): string {
   return path.join(resolvePaperclipInstanceRootForAdapter(), "vibe-homes", company, agent);
 }
 
+type DedicatedHomeConfig = Pick<VibeAdapterConfig, "vibeHome" | "dedicatedHome">;
+
+function homeError(home: string, reason: string): Error {
+  return new Error(`Cannot use the dedicated Vibe home ${home}: ${reason}. Set vibeHome explicitly to use another directory.`);
+}
+
+/**
+ * Walks `vibe-homes/<companyId>/<agentId>` below the Paperclip instance root
+ * one component at a time and rejects anything that is not a plain directory.
+ * A symlink there would alias this agent's home onto another agent's, or onto a
+ * shared home, so its credentials, sessions and skill links would be shared.
+ * Missing components are created `0700` when `create` is set, otherwise the
+ * walk ends there. The instance root itself may be a symlink (a mount).
+ */
+async function walkDedicatedHome(home: string, create: boolean): Promise<void> {
+  const root = resolvePaperclipInstanceRootForAdapter();
+  if (create) await fs.mkdir(root, { recursive: true });
+  let current = root;
+  for (const segment of path.relative(root, home).split(path.sep)) {
+    current = path.join(current, segment);
+    let info = await fs.lstat(current).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw homeError(home, `${current} cannot be inspected (${error.code ?? error.message})`);
+    });
+    if (!info) {
+      if (!create) return;
+      await fs.mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw homeError(home, `${current} cannot be created (${error.code ?? error.message})`);
+      });
+      info = await fs.lstat(current);
+    }
+    if (!info.isDirectory()) {
+      throw homeError(home, `${current} is ${info.isSymbolicLink() ? "a symbolic link" : "not a directory"}, which could share another home`);
+    }
+  }
+}
+
+/** Rejects an aliased default home without creating or changing anything. */
+export async function checkDedicatedVibeHome(config: DedicatedHomeConfig): Promise<void> {
+  if (config.dedicatedHome) await walkDedicatedHome(config.vibeHome, false);
+}
+
 /**
  * Creates the agent's default home, private to its owner: it holds credentials
  * and session journals. A directory that already exists (a skill sync or
- * `vibe --setup` can create it first, with the process umask) is tightened too.
+ * `vibe --setup` can create it first, with the process umask) is tightened too,
+ * and a home that cannot be made private is an error, never silently shared.
  * An explicitly configured home is never touched. Returns whether the config
  * names a dedicated home.
  */
-export async function ensureDedicatedVibeHome(config: Pick<VibeAdapterConfig, "vibeHome" | "dedicatedHome">): Promise<boolean> {
+export async function ensureDedicatedVibeHome(config: DedicatedHomeConfig): Promise<boolean> {
   if (!config.dedicatedHome) return false;
-  await fs.mkdir(config.vibeHome, { recursive: true, mode: 0o700 });
-  await fs.chmod(config.vibeHome, 0o700).catch(() => {});
+  await walkDedicatedHome(config.vibeHome, true);
+  if (process.platform === "win32") return true;
+  const isPrivate = async () => ((await fs.stat(config.vibeHome)).mode & 0o077) === 0;
+  if (!(await isPrivate())) {
+    await fs.chmod(config.vibeHome, 0o700).catch((error: NodeJS.ErrnoException) => {
+      throw homeError(config.vibeHome, `it is accessible to other users and cannot be made private (${error.code ?? error.message})`);
+    });
+    if (!(await isPrivate())) throw homeError(config.vibeHome, "it is accessible to other users and stayed that way after chmod 0700");
+  }
   return true;
 }
 

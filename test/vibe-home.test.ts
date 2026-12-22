@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test, { after } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterSkillContext } from "@paperclipai/adapter-utils";
 import { defaultVibeHome, readConfig } from "../src/server/config.js";
@@ -10,7 +10,7 @@ import { execute } from "../src/server/execute.js";
 import { buildEnvironment } from "../src/server/runtime.js";
 import { createSessionParams } from "../src/server/session.js";
 import { skillLinksStatePath } from "../src/server/skill-state.js";
-import { listSkills, syncSkills } from "../src/server/skills.js";
+import { listSkills, syncSkills, syncSkillsForRun } from "../src/server/skills.js";
 import { testEnvironment } from "../src/server/test.js";
 import { type } from "../src/metadata.js";
 
@@ -255,4 +255,141 @@ test("diagnostics check the run-time home when the host names the agent", async 
   await fs.writeFile(path.join(defaultVibeHome(scope), ".env"), "MISTRAL_API_KEY=x\n");
   const present = await testEnvironment(input);
   assert.equal(present.checks.find((entry) => entry.code === "auth")?.level, "info");
+});
+
+// An existing symlink at a default-home path would alias one agent's home onto
+// another's (or onto a shared home): auth, sessions and skill links would leak.
+const ALIAS_MESSAGE = /Cannot use the dedicated Vibe home .*symbolic link.*Set vibeHome explicitly/;
+
+let instanceCounter = 0;
+
+/** A fresh Paperclip instance for one test, so a planted symlink cannot leak into other tests. */
+function isolateInstance(t: TestContext): string {
+  const previous = process.env.PAPERCLIP_INSTANCE_ID;
+  process.env.PAPERCLIP_INSTANCE_ID = `alias-${instanceCounter++}`;
+  t.after(() => {
+    process.env.PAPERCLIP_INSTANCE_ID = previous;
+  });
+  return path.join(process.env.PAPERCLIP_HOME as string, "instances", process.env.PAPERCLIP_INSTANCE_ID);
+}
+
+async function aliasFixture(t: TestContext, link: "agent" | "company" | "root") {
+  const instance = isolateInstance(t);
+  const harness = await makeHarness();
+  await addSkill(harness);
+  const owner = { companyId: "company-o", agentId: "agent-owner" };
+  assert.equal((await execute(makeContext(harness, owner).ctx)).errorMessage, null);
+  let ownerHome = defaultVibeHome(owner);
+  let victim = owner;
+  if (link === "agent") {
+    victim = { companyId: owner.companyId, agentId: "agent-victim" };
+    await fs.symlink(ownerHome, defaultVibeHome(victim));
+  } else if (link === "company") {
+    victim = { companyId: "company-victim", agentId: owner.agentId };
+    await fs.symlink(path.dirname(ownerHome), path.dirname(defaultVibeHome(victim)));
+  } else {
+    // The agent's own home was relocated and left reachable through a symlink.
+    await fs.rename(path.join(instance, "vibe-homes"), path.join(instance, "real-homes"));
+    await fs.symlink(path.join(instance, "real-homes"), path.join(instance, "vibe-homes"));
+    ownerHome = path.join(instance, "real-homes", owner.companyId, owner.agentId);
+  }
+  await fs.writeFile(path.join(ownerHome, ".env"), "MISTRAL_API_KEY=owner\n");
+  return { harness, victim, ownerHome };
+}
+
+for (const link of ["agent", "company", "root"] as const) {
+  test(`a default home reached through a symlinked ${link === "root" ? "vibe-homes directory" : link} is rejected everywhere`, async (t) => {
+    const { harness, victim, ownerHome } = await aliasFixture(t, link);
+    const runsBefore = (await captured(harness)).length;
+    const skillsBefore = await fs.readdir(path.join(ownerHome, "skills"));
+    const result = await execute(makeContext(harness, victim).ctx);
+    assert.equal(result.errorCode, "vibe_adapter_setup_error");
+    assert.match(result.errorMessage ?? "", ALIAS_MESSAGE);
+    assert.equal((await captured(harness)).length, runsBefore);
+    await assert.rejects(listSkills(skillContext(harness, victim)), ALIAS_MESSAGE);
+    harness.config.paperclipRuntimeSkills = [];
+    await assert.rejects(syncSkills(skillContext(harness, victim), []), ALIAS_MESSAGE);
+    await assert.rejects(syncSkillsForRun(harness.config, async () => {}, victim), ALIAS_MESSAGE);
+    const env = await testEnvironment({ ...victim, adapterType: type, config: harness.config });
+    assert.equal(env.status, "fail");
+    assert.match(env.checks.find((entry) => entry.code === "vibe_home")?.message ?? "", ALIAS_MESSAGE);
+    assert.equal(env.checks.some((entry) => entry.code === "auth"), false);
+    // The owner's home is untouched: skills still linked, credentials unread by the victim.
+    assert.deepEqual(await fs.readdir(path.join(ownerHome, "skills")), skillsBefore);
+  });
+}
+
+test("a symlinked default home is not chmod-ed and never reaches a shared home", async (t) => {
+  isolateInstance(t);
+  const harness = await makeHarness();
+  await addSkill(harness);
+  const shared = path.join(SANDBOX, "legacy-shared");
+  await fs.mkdir(shared, { recursive: true, mode: 0o755 });
+  await fs.chmod(shared, 0o755);
+  const scope = { companyId: "company-s", agentId: "agent-s" };
+  await fs.mkdir(path.dirname(defaultVibeHome(scope)), { recursive: true });
+  await fs.symlink(shared, defaultVibeHome(scope));
+  const result = await execute(makeContext(harness, scope).ctx);
+  assert.match(result.errorMessage ?? "", ALIAS_MESSAGE);
+  assert.equal((await fs.stat(shared)).mode & 0o777, 0o755);
+  assert.deepEqual(await fs.readdir(shared), []);
+  assert.equal((await captured(harness)).length, 0);
+});
+
+test("a dangling symlink at the default home is rejected too", async (t) => {
+  isolateInstance(t);
+  const harness = await makeHarness();
+  const scope = { companyId: "company-d2", agentId: "agent-d2" };
+  await fs.mkdir(path.dirname(defaultVibeHome(scope)), { recursive: true });
+  await fs.symlink(path.join(SANDBOX, "does-not-exist"), defaultVibeHome(scope));
+  const result = await execute(makeContext(harness, scope).ctx);
+  assert.match(result.errorMessage ?? "", ALIAS_MESSAGE);
+  await assert.rejects(fs.stat(path.join(SANDBOX, "does-not-exist")));
+});
+
+test("an explicit vibeHome may still be a symlink", async () => {
+  const real = path.join(SANDBOX, "real-explicit");
+  const link = path.join(SANDBOX, "link-explicit");
+  await fs.mkdir(real, { recursive: true });
+  await fs.symlink(real, link);
+  const harness = await makeHarness({ vibeHome: link });
+  const result = await execute(makeContext(harness, { companyId: "company-e", agentId: "agent-e" }).ctx);
+  assert.equal(result.errorMessage, null);
+});
+
+test("a home that cannot be made private fails the run before Vibe starts", async (t) => {
+  isolateInstance(t);
+  const harness = await makeHarness();
+  await addSkill(harness);
+  const scope = { companyId: "company-p", agentId: "agent-p" };
+  const home = defaultVibeHome(scope);
+  await fs.mkdir(home, { recursive: true, mode: 0o755 });
+  await fs.chmod(home, 0o755);
+  const original = fs.chmod;
+  t.mock.method(fs, "chmod", async () => {
+    throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+  });
+  const result = await execute(makeContext(harness, scope).ctx);
+  assert.equal(result.errorCode, "vibe_adapter_setup_error");
+  assert.match(result.errorMessage ?? "", /accessible to other users and cannot be made private \(EPERM\)/);
+  assert.equal((await captured(harness)).length, 0);
+  await assert.rejects(fs.lstat(path.join(home, "skills")));
+  await assert.rejects(syncSkills(skillContext(harness, scope), []), /cannot be made private/);
+  t.mock.restoreAll();
+  assert.equal(fs.chmod, original);
+  assert.equal((await execute(makeContext(harness, scope).ctx)).errorMessage, null);
+  assert.equal((await fs.stat(home)).mode & 0o777, 0o700);
+});
+
+test("a home that stays accessible after chmod is rejected", async (t) => {
+  isolateInstance(t);
+  const harness = await makeHarness();
+  const scope = { companyId: "company-q", agentId: "agent-q" };
+  const home = defaultVibeHome(scope);
+  await fs.mkdir(home, { recursive: true, mode: 0o755 });
+  await fs.chmod(home, 0o755);
+  t.mock.method(fs, "chmod", async () => {});
+  const result = await execute(makeContext(harness, scope).ctx);
+  assert.match(result.errorMessage ?? "", /stayed that way after chmod 0700/);
+  assert.equal((await captured(harness)).length, 0);
 });

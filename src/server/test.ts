@@ -3,7 +3,7 @@ import path from "node:path";
 import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { ensureAbsoluteDirectory, ensureCommandResolvable } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
-import { readConfig } from "./config.js";
+import { checkDedicatedVibeHome, readConfig } from "./config.js";
 import { buildEnvironment, probeVibe, requiredVibeFlags } from "./runtime.js";
 import { unsupportedExecutionTargetMessage } from "./target.js";
 
@@ -38,6 +38,12 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
     checks.push({ code: "config", level: "info", message: "Adapter configuration is valid." });
   } catch (error) {
     checks.push({ code: "config", level: "error", message: error instanceof Error ? error.message : String(error) });
+    return result(checks);
+  }
+  try {
+    await checkDedicatedVibeHome(config);
+  } catch (error) {
+    checks.push({ code: "vibe_home", level: "error", message: error instanceof Error ? error.message : String(error) });
     return result(checks);
   }
   try {
