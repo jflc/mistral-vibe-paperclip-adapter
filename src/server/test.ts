@@ -83,8 +83,6 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
     });
   }
   const hasEnvironmentKey = Boolean(env.MISTRAL_API_KEY);
-  const hasDotEnv = config.vibeHome ? await pathExists(path.join(config.vibeHome, ".env")) : false;
-  const hasConfig = config.vibeHome ? await pathExists(path.join(config.vibeHome, "config.toml")) : false;
   if (!config.vibeHome) {
     checks.push({
       code: "vibe_home",
@@ -93,7 +91,10 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
       hint: "Authenticate each agent's home with VIBE_HOME=<path from the run log> vibe --setup, set MISTRAL_API_KEY through Paperclip secrets, or set vibeHome explicitly (for example ~/.vibe to keep using the shared home).",
     });
   }
-  if (hasEnvironmentKey || hasDotEnv || hasConfig) {
+  const hasHomeAuth = config.vibeHome
+    ? (await pathExists(path.join(config.vibeHome, ".env"))) || (await pathExists(path.join(config.vibeHome, "config.toml")))
+    : false;
+  if (hasEnvironmentKey || hasHomeAuth) {
     checks.push({ code: "auth", level: "info", message: "Vibe authentication configuration is present; Vibe will validate it when a run starts." });
   } else if (config.vibeHome) {
     checks.push({ code: "auth", level: "warn", message: "No MISTRAL_API_KEY, vibeHome/.env, or vibeHome/config.toml was found.", hint: "Authenticate with Vibe, configure another supported provider, or set MISTRAL_API_KEY through Paperclip secrets." });

@@ -9,6 +9,7 @@ import {
   parseObject,
   resolvePaperclipInstanceRootForAdapter,
 } from "@paperclipai/adapter-utils/server-utils";
+import { SAFE_SKILL_NAME as SAFE_PATH_SEGMENT } from "./skill-state.js";
 
 export const APPROVAL_POLICIES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const;
 export type ApprovalPolicy = (typeof APPROVAL_POLICIES)[number];
@@ -87,10 +88,8 @@ export interface VibeHomeScope {
   agentId: string;
 }
 
-const HOME_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
 function homeSegment(label: string, value: string): string {
-  if (!HOME_SEGMENT.test(value)) {
+  if (!SAFE_PATH_SEGMENT.test(value)) {
     throw new Error(
       `Cannot resolve a dedicated Vibe home: ${label} is not a safe directory name. Set vibeHome explicitly.`,
     );

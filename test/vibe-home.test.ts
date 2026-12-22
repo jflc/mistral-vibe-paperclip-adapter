@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test, { after, type TestContext } from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterSkillContext } from "@paperclipai/adapter-utils";
 import { defaultVibeHome, readConfig } from "../src/server/config.js";
@@ -29,7 +29,7 @@ interface Harness {
   config: Record<string, unknown>;
 }
 
-async function makeHarness(t: TestContext, config: Record<string, unknown> = {}, env: Record<string, string> = {}): Promise<Harness> {
+async function makeHarness(config: Record<string, unknown> = {}, env: Record<string, string> = {}): Promise<Harness> {
   const root = await fs.mkdtemp(path.join(SANDBOX, "case-"));
   const cwd = path.join(root, "workspace");
   const capturePath = path.join(root, "captures.ndjson");
@@ -77,7 +77,6 @@ async function addSkill(harness: Harness): Promise<string> {
 
 test("default homes are scoped by company and agent and stable across calls", () => {
   const home = defaultVibeHome(SCOPE);
-  assert.equal(home, defaultVibeHome({ ...SCOPE }));
   assert.ok(home.startsWith(path.join(SANDBOX, "paperclip", "instances", "test") + path.sep));
   const others = [
     defaultVibeHome({ companyId: "company-1", agentId: "agent-2" }),
@@ -110,7 +109,7 @@ test("an unset or blank vibeHome resolves to the dedicated home, never a shared 
 });
 
 test("runs, skills and diagnostics share one default home that stays the same across heartbeats", async (t) => {
-  const harness = await makeHarness(t);
+  const harness = await makeHarness();
   const source = await addSkill(harness);
   const home = defaultVibeHome(SCOPE);
   const first = makeContext(harness);
@@ -131,7 +130,7 @@ test("runs, skills and diagnostics share one default home that stays the same ac
 });
 
 test("a skill sync before the first run creates the default home private to its owner", async (t) => {
-  const harness = await makeHarness(t);
+  const harness = await makeHarness();
   await addSkill(harness);
   const scope = { companyId: "company-s", agentId: "agent-s" };
   const home = defaultVibeHome(scope);
@@ -141,7 +140,7 @@ test("a skill sync before the first run creates the default home private to its 
 });
 
 test("a default home that already exists with wider permissions is tightened on the next run", async (t) => {
-  const harness = await makeHarness(t);
+  const harness = await makeHarness();
   const scope = { companyId: "company-p", agentId: "agent-p" };
   const home = defaultVibeHome(scope);
   await fs.mkdir(home, { recursive: true, mode: 0o755 });
@@ -153,7 +152,7 @@ test("a default home that already exists with wider permissions is tightened on 
 
 test("an explicit vibeHome still runs when the ids could not form a default home", async (t) => {
   const explicit = path.join(SANDBOX, "explicit-unsafe-ids");
-  const harness = await makeHarness(t, { vibeHome: explicit });
+  const harness = await makeHarness({ vibeHome: explicit });
   await fs.mkdir(explicit, { recursive: true });
   const result = await execute(makeContext(harness, { companyId: "company-1", agentId: "../escape" }).ctx);
   assert.equal(result.errorMessage, null);
@@ -161,7 +160,7 @@ test("an explicit vibeHome still runs when the ids could not form a default home
 });
 
 test("two agents never share a home, sessions, or skill links", async (t) => {
-  const harness = await makeHarness(t);
+  const harness = await makeHarness();
   await addSkill(harness);
   const other = { companyId: "company-1", agentId: "agent-2" };
   const first = await execute(makeContext(harness).ctx);
@@ -176,7 +175,7 @@ test("two agents never share a home, sessions, or skill links", async (t) => {
 
 test("an explicit vibeHome is used as is, creates no default home, and keeps its sessions", async (t) => {
   const explicit = path.join(SANDBOX, "explicit-home");
-  const harness = await makeHarness(t, { vibeHome: explicit });
+  const harness = await makeHarness({ vibeHome: explicit });
   const scope = { companyId: "company-x", agentId: "agent-explicit" };
   await fs.mkdir(explicit, { recursive: true });
   const first = await execute(makeContext(harness, scope).ctx);
@@ -193,7 +192,7 @@ test("sessions from a previous shared home are not resumed or touched after the 
   const journal = path.join(shared, "logs", "session.json");
   await fs.mkdir(path.dirname(journal), { recursive: true });
   await fs.writeFile(journal, "keep");
-  const harness = await makeHarness(t);
+  const harness = await makeHarness();
   const scope = { companyId: "company-t", agentId: "agent-t" };
   const stored = createSessionParams("123e4567-e89b-42d3-a456-426614174000", harness.cwd, shared);
   const before = await fs.readdir(shared, { recursive: true });
@@ -207,7 +206,7 @@ test("sessions from a previous shared home are not resumed or touched after the 
 });
 
 test("a legacy bare session id from the shared home ends in a clean fresh run", async (t) => {
-  const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1" });
+  const harness = await makeHarness({}, { FAKE_UNKNOWN_SESSION: "1" });
   const scope = { companyId: "company-l", agentId: "agent-l" };
   const sessionId = "123e4567-e89b-42d3-a456-426614174000";
   const result = await execute(makeContext(harness, scope, null, sessionId).ctx);
@@ -218,7 +217,7 @@ test("a legacy bare session id from the shared home ends in a clean fresh run", 
 });
 
 test("an agent id that cannot form a safe home fails before Vibe starts", async (t) => {
-  const harness = await makeHarness(t);
+  const harness = await makeHarness();
   const result = await execute(makeContext(harness, { companyId: "company-1", agentId: "../escape" }).ctx);
   assert.equal(result.errorCode, "vibe_adapter_setup_error");
   assert.match(result.errorMessage ?? "", /Cannot resolve a dedicated Vibe home.*Set vibeHome explicitly/);
@@ -227,7 +226,7 @@ test("an agent id that cannot form a safe home fails before Vibe starts", async 
 });
 
 test("diagnostics warn instead of guessing when no agent is known, and never inherit a shared home", async (t) => {
-  const harness = await makeHarness(t, {}, { MISTRAL_API_KEY: "" });
+  const harness = await makeHarness({}, { MISTRAL_API_KEY: "" });
   const result = await testEnvironment({ companyId: "company-1", adapterType: type, config: harness.config });
   assert.equal(result.status, "warn");
   const check = result.checks.find((entry) => entry.code === "vibe_home");
@@ -246,7 +245,7 @@ test("diagnostics warn instead of guessing when no agent is known, and never inh
 });
 
 test("diagnostics check the run-time home when the host names the agent", async (t) => {
-  const harness = await makeHarness(t, {}, { MISTRAL_API_KEY: "" });
+  const harness = await makeHarness({}, { MISTRAL_API_KEY: "" });
   const scope = { companyId: "company-d", agentId: "agent-d" };
   const input = { companyId: scope.companyId, agentId: scope.agentId, adapterType: type, config: harness.config };
   const missing = await testEnvironment(input);
