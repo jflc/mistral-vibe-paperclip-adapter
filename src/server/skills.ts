@@ -17,7 +17,7 @@ import {
   type PaperclipSkillEntry,
 } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
-import { readConfig, type VibeAdapterConfig } from "./config.js";
+import { checkDedicatedVibeHome, ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "./config.js";
 import { withSkillSyncLock } from "./skill-lock.js";
 import {
   errorMessage,
@@ -199,6 +199,8 @@ function mountableEntries(loaded: LoadedSkills, key: string): PaperclipSkillEntr
 }
 
 async function loadSkills(configValue: Record<string, unknown>, config: VibeAdapterConfig, scope: SkillSyncScope): Promise<LoadedSkills> {
+  // Before any state is read or any link is reconciled in a possibly aliased home.
+  await checkDedicatedVibeHome(config);
   const warnings: string[] = [];
   const rawEntries = await readPaperclipRuntimeSkillEntries(configValue, PACKAGE_ROOT);
   const rawCatalog = configValue.paperclipRuntimeSkills;
@@ -1123,8 +1125,8 @@ async function confirmInstalledRows(base: AdapterSkillSnapshot, skillsHome: stri
 }
 
 export async function listSkills(ctx: AdapterSkillContext): Promise<AdapterSkillSnapshot> {
-  const config = readConfig(ctx.config);
   const scope: SkillSyncScope = { agentId: ctx.agentId, companyId: ctx.companyId };
+  const config = readConfig(ctx.config, scope);
   return withSkillSyncLock(config.vibeHome, async () => {
     const loaded = await loadSkills(ctx.config, config, scope);
     return snapshot(loaded, []);
@@ -1133,8 +1135,10 @@ export async function listSkills(ctx: AdapterSkillContext): Promise<AdapterSkill
 
 export async function syncSkills(ctx: AdapterSkillContext, desiredSkills: string[]): Promise<AdapterSkillSnapshot> {
   const configValue = writePaperclipSkillSyncPreference(ctx.config, desiredSkills);
-  const config = readConfig(configValue);
   const scope: SkillSyncScope = { agentId: ctx.agentId, companyId: ctx.companyId };
+  const config = readConfig(configValue, scope);
+  // Before the first run the skill sync would otherwise create the home itself, with the umask's mode.
+  await ensureDedicatedVibeHome(config);
   return withSkillSyncLock(config.vibeHome, async () => {
     const loaded = await loadSkills(configValue, config, scope);
     const applied = await applySkills(loaded);
@@ -1147,7 +1151,9 @@ export async function syncSkillsForRun(
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
   scope: SkillSyncScope,
 ): Promise<void> {
-  const config = readConfig(configValue);
+  const config = readConfig(configValue, scope);
+  // Skill sync would otherwise create an absent default home with the umask's mode.
+  await ensureDedicatedVibeHome(config);
   let warnings: string[] = [];
   const fatal = await withSkillSyncLock(config.vibeHome, async () => {
     const loaded = await loadSkills(configValue, config, scope);

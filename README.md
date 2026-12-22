@@ -36,7 +36,7 @@ adapterType: mistral_vibe_local
 adapterConfig:
   cwd: /absolute/path/to/dedicated/workspace
   command: vibe
-  vibeHome: /absolute/path/to/paperclip-vibe-homes/agent-1
+  # vibeHome is optional: unset gives the agent its own dedicated home
   approvalPolicy: accept-edits
   timeoutSec: 1800
   graceSec: 10
@@ -46,11 +46,28 @@ adapterConfig:
 
 Optional fields include `model`, `agent`, `thinking`, `promptTemplate`, `maxPrice`, `maxTokens`, `enabledTools`, `disabledTools`, and `env`. Leave `model` empty to use Vibe's active model. Tool filters accept exact names, globs, and `re:` regular expressions.
 
-Use a dedicated `vibeHome` for each agent. It isolates sessions and skill symlinks; place it on persistent storage. Authenticate it interactively on the Paperclip host:
+### Vibe home
+
+Each agent gets a dedicated Vibe home, which holds its credentials, session journals, settings and skill links. When `vibeHome` is unset, the adapter uses `<paperclip instance>/vibe-homes/<companyId>/<agentId>`. The instance directory is `$PAPERCLIP_HOME/instances/$PAPERCLIP_INSTANCE_ID` (default `~/.paperclip/instances/default`), so the home sits on Paperclip's persistent storage and is never nested in a shared Vibe home. The path depends only on the two ids, which are used verbatim, so an agent keeps it across heartbeats and no two agents share one (on a case-insensitive filesystem, ids that differ only in case would share one). The adapter creates it with mode `0700` on first run (or first skill sync), tightens an existing one to `0700`, and logs its path at the start of every run. If an id is not a safe directory name, the run fails with a configuration error asking you to set `vibeHome` explicitly. The same error is raised, before Vibe or skill sync touches anything, when `vibe-homes`, the company directory or the agent directory is a symlink (or not a directory), because it could alias another agent's or a shared home; when any of them is owned by another user; and, on a run or skill sync, when the home is accessible to other users and cannot be made `0700`. A `vibe-homes` or company directory that group or others can write to is tightened by a run or skill sync, because they could rename the agent's directory; if that fails, so does the run or sync. The environment test and skill listing check for symlinks and ownership but never change permissions. Fix the path or set `vibeHome` explicitly; a configured `vibeHome` may be a symlink.
+
+The same path is used for CLI runs, skill management, and the environment test. The host's environment test does not name an agent, so with `vibeHome` unset it cannot check a home's authentication: it reports a warning (`vibe_home`), or an informational note when `MISTRAL_API_KEY` is set, since that key does not depend on the home. Set `vibeHome` explicitly to have that test check a specific home.
+
+An explicit `vibeHome` is used exactly as configured, with the same session resume and skill-link protections as before. Agents that point at the same explicit home share its sessions and skill links.
+
+Authenticate a dedicated home on the Paperclip host, using the path from the run log:
 
 ```bash
-VIBE_HOME=/absolute/path/to/paperclip-vibe-homes/agent-1 vibe --setup
+VIBE_HOME="<paperclip instance>/vibe-homes/<companyId>/<agentId>" vibe --setup
 ```
+
+#### Moving from the shared `~/.vibe`
+
+Earlier versions used `~/.vibe` when `vibeHome` was unset, and their config schema offered `~/.vibe` as the field default. An agent whose stored configuration already contains `vibeHome: ~/.vibe` keeps the shared home; clear the field to move it to a dedicated home. After upgrading, an agent without `vibeHome` switches to its empty dedicated home. The adapter never moves, copies or deletes the shared home. Choose one of these for each agent:
+
+- Keep using the shared home: set `vibeHome: ~/.vibe` (or the path you had). Sessions, credentials and skill links stay exactly as they are, and sessions keep resuming.
+- Move to a dedicated home: authenticate it (`vibe --setup` as above, or set `MISTRAL_API_KEY` through Paperclip secrets). Copy credentials yourself only if you want to reuse them (for example `.env` and `config.toml`).
+
+Sessions stored for the old home are not resumed from the new one, because resume requires the same `vibeHome`: the next run starts a fresh session. A run resumed from a stored session ID without its parameters is retried once as a fresh session (see below). Old session data stays in the shared home until you remove it, as do the Paperclip-managed skill links in its `skills` directory and their ownership state in `paperclip-skill-links`: the adapter no longer reconciles them once the agent leaves that home, so remove them yourself if no other agent still uses the shared home.
 
 Alternatively, inject `MISTRAL_API_KEY` or another supported provider credential through Paperclip's secret environment mechanism. Never put credentials in `promptTemplate`, agent instructions, or source control.
 

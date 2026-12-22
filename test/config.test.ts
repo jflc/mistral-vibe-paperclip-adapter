@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readConfig } from "../src/server/config.js";
+import { readConfig as parseConfig } from "../src/server/config.js";
+
+const SCOPE = { companyId: "company-1", agentId: "agent-1" };
+const readConfig = (value: Record<string, unknown>) => parseConfig(value, SCOPE);
 
 test("uses safe defaults", () => {
   const config = readConfig({ cwd: "/workspace/project" });

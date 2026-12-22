@@ -3,7 +3,7 @@ import path from "node:path";
 import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { ensureAbsoluteDirectory, ensureCommandResolvable } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
-import { readConfig } from "./config.js";
+import { checkDedicatedVibeHome, readConfig } from "./config.js";
 import { buildEnvironment, probeVibe, requiredVibeFlags } from "./runtime.js";
 import { unsupportedExecutionTargetMessage } from "./target.js";
 
@@ -31,10 +31,19 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
   }
   let config: ReturnType<typeof readConfig>;
   try {
-    config = readConfig(ctx.config);
+    // The host's environment test names no agent, so an unset vibeHome stays
+    // unresolved here; a host that supplies agentId gets the run-time path.
+    const agentId = (ctx as { agentId?: unknown }).agentId;
+    config = readConfig(ctx.config, typeof agentId === "string" && agentId.trim() ? { companyId: ctx.companyId, agentId } : null);
     checks.push({ code: "config", level: "info", message: "Adapter configuration is valid." });
   } catch (error) {
     checks.push({ code: "config", level: "error", message: error instanceof Error ? error.message : String(error) });
+    return result(checks);
+  }
+  try {
+    await checkDedicatedVibeHome(config);
+  } catch (error) {
+    checks.push({ code: "vibe_home", level: "error", message: error instanceof Error ? error.message : String(error) });
     return result(checks);
   }
   try {
@@ -80,11 +89,24 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
     });
   }
   const hasEnvironmentKey = Boolean(env.MISTRAL_API_KEY);
-  const hasDotEnv = await pathExists(path.join(config.vibeHome, ".env"));
-  const hasConfig = await pathExists(path.join(config.vibeHome, "config.toml"));
-  if (hasEnvironmentKey || hasDotEnv || hasConfig) {
+  if (!config.vibeHome) {
+    // An environment key authenticates every agent's home, so only without one is there anything to warn about.
+    const base = "vibeHome is not set, so each agent uses its own dedicated Vibe home, resolved when it runs: <paperclip instance>/vibe-homes/<companyId>/<agentId>.";
+    checks.push(hasEnvironmentKey
+      ? { code: "vibe_home", level: "info", message: `${base} MISTRAL_API_KEY is set, so authentication does not depend on that home.` }
+      : {
+        code: "vibe_home",
+        level: "warn",
+        message: `${base} Authentication there cannot be checked from this test.`,
+        hint: "Authenticate each agent's home with VIBE_HOME=<path from the run log> vibe --setup, set MISTRAL_API_KEY through Paperclip secrets, or set vibeHome explicitly (for example ~/.vibe to keep using the shared home).",
+      });
+  }
+  const hasHomeAuth = config.vibeHome
+    ? (await pathExists(path.join(config.vibeHome, ".env"))) || (await pathExists(path.join(config.vibeHome, "config.toml")))
+    : false;
+  if (hasEnvironmentKey || hasHomeAuth) {
     checks.push({ code: "auth", level: "info", message: "Vibe authentication configuration is present; Vibe will validate it when a run starts." });
-  } else {
+  } else if (config.vibeHome) {
     checks.push({ code: "auth", level: "warn", message: "No MISTRAL_API_KEY, vibeHome/.env, or vibeHome/config.toml was found.", hint: "Authenticate with Vibe, configure another supported provider, or set MISTRAL_API_KEY through Paperclip secrets." });
   }
   if (config.approvalPolicy === "auto-approve") {
