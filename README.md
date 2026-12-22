@@ -57,7 +57,7 @@ An explicit `vibeHome` is used exactly as configured, with the same session resu
 Authenticate a dedicated home on the Paperclip host, using the path from the run log:
 
 ```bash
-VIBE_HOME=<paperclip instance>/vibe-homes/<companyId>/<agentId> vibe --setup
+VIBE_HOME="<paperclip instance>/vibe-homes/<companyId>/<agentId>" vibe --setup
 ```
 
 #### Moving from the shared `~/.vibe`

@@ -9,7 +9,13 @@ import {
   parseObject,
   resolvePaperclipInstanceRootForAdapter,
 } from "@paperclipai/adapter-utils/server-utils";
-import { SAFE_SKILL_NAME as SAFE_PATH_SEGMENT } from "./skill-state.js";
+
+/**
+ * What an id may look like to become a directory name of a default home. Kept
+ * apart from the skill-name pattern: relaxing that one must not widen the path
+ * segments a home can be built from.
+ */
+const SAFE_PATH_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export const APPROVAL_POLICIES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const;
 export type ApprovalPolicy = (typeof APPROVAL_POLICIES)[number];

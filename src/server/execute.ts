@@ -344,12 +344,15 @@ async function executeInternal(ctx: AdapterExecutionContext): Promise<AdapterExe
     const scope = { agentId: ctx.agent.id, companyId: ctx.agent.companyId };
     const config = readConfig(ctx.config, scope);
     await ensureAbsoluteDirectory(config.cwd);
-    if (await ensureDedicatedVibeHome(config)) {
-      await ctx.onLog("stderr", `[paperclip-vibe] Using dedicated Vibe home ${config.vibeHome}\n`);
-    }
     const env = buildEnvironment(ctx, config);
     cancellation = createRunCancellation(ctx, config.graceSec);
     cancellation.throwIfCancelled();
+    // After the configuration and cancellation checks, so a run that cannot
+    // start creates nothing; before any Vibe process, so none runs in a home
+    // that is not yet private.
+    if (await ensureDedicatedVibeHome(config)) {
+      await ctx.onLog("stderr", `[paperclip-vibe] Using dedicated Vibe home ${config.vibeHome}\n`);
+    }
     await assertVibeSupport(config, env, ctx.runId, cancellation.wrapOnSpawn());
     cancellation.throwIfCancelled();
     await syncSkillsForRun(ctx.config, ctx.onLog, scope);

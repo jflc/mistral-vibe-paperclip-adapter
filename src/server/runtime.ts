@@ -43,8 +43,10 @@ export function buildEnvironment(ctx: AdapterExecutionContext, config: VibeAdapt
     : null;
   if (issueIds) env.PAPERCLIP_LINKED_ISSUE_IDS = issueIds;
   if (ctx.authToken) env.PAPERCLIP_API_KEY = ctx.authToken;
-  // Without a resolved home (environment test with an unknown agent) Vibe's
-  // own default applies; never inherit a shared home from the host process.
+  // Without a resolved home (environment test with an unknown agent) the host
+  // process's own VIBE_HOME is not forwarded, so the probes run with Vibe's
+  // built-in default home (`~/.vibe`). No run uses that fallback: runs always
+  // have a resolved home.
   if (config.vibeHome) env.VIBE_HOME = config.vibeHome;
   else delete env.VIBE_HOME;
   const withPath = ensurePathInEnv(env);
