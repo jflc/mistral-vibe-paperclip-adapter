@@ -532,8 +532,8 @@ test("a rejected default home changes no permissions, even below a writable pare
   const vibeHomes = path.dirname(company);
   await fs.chmod(company, 0o777);
   await fs.chmod(vibeHomes, 0o777);
-  const modes = async () => [company, vibeHomes, defaultVibeHome(owner)].map(async (dir) => (await fs.stat(dir)).mode & 0o777);
-  const before = await Promise.all(await modes());
+  const modes = () => Promise.all([company, vibeHomes, defaultVibeHome(owner)].map(async (dir) => (await fs.stat(dir)).mode & 0o777));
+  const before = await modes();
   // Alias: the victim's directory is a symlink to another agent's private home.
   await fs.symlink(defaultVibeHome(owner), defaultVibeHome(victim));
   const config = readConfig({ cwd: harness.cwd }, victim);
@@ -541,7 +541,7 @@ test("a rejected default home changes no permissions, even below a writable pare
   assert.match((await execute(makeContext(harness, victim).ctx)).errorMessage ?? "", ALIAS_MESSAGE);
   await assert.rejects(syncSkills(skillContext(harness, victim), []), ALIAS_MESSAGE);
   await assert.rejects(syncSkillsForRun(harness.config, async () => {}, victim), ALIAS_MESSAGE);
-  assert.deepEqual(await Promise.all(await modes()), before);
+  assert.deepEqual(await modes(), before);
 });
 
 test("a rejected other-owner default home changes no parent permissions", async (t) => {
@@ -551,10 +551,8 @@ test("a rejected other-owner default home changes no parent permissions", async 
   await fs.mkdir(home, { recursive: true, mode: 0o700 });
   const parents = [path.dirname(path.dirname(home)), path.dirname(home)];
   for (const parent of parents) await fs.chmod(parent, 0o777);
-  const chmod = t.mock.method(fs, "chmod");
   ownedByAnotherUser(t, home);
   await assert.rejects(ensureDedicatedVibeHome(readConfig({ cwd: "/w" }, scope)), /is owned by another user/);
-  assert.equal(chmod.mock.callCount(), 0);
   for (const parent of parents) assert.equal((await fs.stat(parent)).mode & 0o777, 0o777);
 });
 

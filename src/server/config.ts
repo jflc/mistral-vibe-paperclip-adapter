@@ -142,9 +142,6 @@ async function walkDedicatedHome(home: string, create: boolean): Promise<void> {
   if (path.isAbsolute(relative) || segments.length !== 3 || segments.includes("..")) {
     throw homeError(home, `it is not inside the Paperclip instance directory ${root}`);
   }
-  // Validate every existing component before changing any of them, so a rejected
-  // home never alters the permissions of directories shared with other agents.
-  if (create) await walkDedicatedHome(home, false);
   if (create) {
     await fs.mkdir(root, { recursive: true }).catch((error: NodeJS.ErrnoException) => {
       throw homeError(home, `${root} cannot be created (${error.code ?? error.message})`);
@@ -201,6 +198,9 @@ export async function checkDedicatedVibeHome(config: DedicatedHomeConfig): Promi
  */
 export async function ensureDedicatedVibeHome(config: DedicatedHomeConfig): Promise<boolean> {
   if (!config.dedicatedHome) return false;
+  // Validate every existing component before changing any of them, so a rejected
+  // home never alters the permissions of directories shared with other agents.
+  await checkDedicatedVibeHome(config);
   await walkDedicatedHome(config.vibeHome, true);
   if (process.platform === "win32") return true;
   const isPrivate = async () => ((await fs.stat(config.vibeHome)).mode & 0o077) === 0;
