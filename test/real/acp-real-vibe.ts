@@ -163,6 +163,19 @@ if (wanted("mcp")) {
   check("mcp: Vibe's config was not written", !(await fs.readFile(path.join(s.home, "config.toml"), "utf8")).includes("paperclip"));
 }
 
+if (wanted("mcp-config")) {
+  // A server the user put in the explicit home's config: does the run's VIBE_MCP_SERVERS add to it or replace it?
+  const s = await scenario("mcp-config", { approvalPolicy: "auto-approve" }, `[[mcp_servers]]\nname = "userconf"\ntransport = "streamable-http"\nurl = "http://127.0.0.1:${mcpPort}/user"\n`);
+  await setValidTokens(["mcp-synthetic-token-AAAAAAAA"]);
+  const before = (await lines(mcpLog)).length;
+  const first = await run(s, "USE_MCP", { mcp: mcpServer("mcp-synthetic-token-AAAAAAAA") });
+  const traffic = (await lines(mcpLog)).slice(before);
+  const user = traffic.filter((entry) => entry.auth === null).length;
+  const run_ = traffic.filter((entry) => entry.auth === hash("mcp-synthetic-token-AAAAAAAA") && !entry.denied).length;
+  console.log(`INFO  mcp-config: user-configured server requests=${user}, run-scoped server requests=${run_} (${user > 0 ? "merged" : "replaced"}) summary=${String(first.result.summary ?? "").slice(0, 80)}`);
+  check("mcp-config: the run-scoped server is reachable beside an explicit home's own config", run_ > 0);
+}
+
 if (wanted("recovery")) {
   const s = await scenario("recovery");
   const first = await run(s, "one");

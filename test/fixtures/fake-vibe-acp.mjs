@@ -39,7 +39,7 @@ log({
   envKeys: Object.keys(process.env).sort(),
 });
 
-if (process.env.FAKE_STDERR_ECHO) process.stderr.write(`token=${process.env.PAPERCLIP_MCP_TOKEN_0 ?? ""} key=${process.env.PAPERCLIP_API_KEY ?? ""}\n`);
+if (process.env.FAKE_STDERR_ECHO) process.stderr.write(`token=${process.env.PAPERCLIP_MCP_TOKEN_0 ?? ""} key=${process.env.PAPERCLIP_API_KEY ?? ""} ${process.env.FAKE_ECHO_EXTRA ?? ""}\n`);
 
 // Switches that must change between runs of one session are read from a file in
 // the home, because config.env is part of the engine's session fingerprint.

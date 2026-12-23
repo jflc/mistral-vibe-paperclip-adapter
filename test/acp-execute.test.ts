@@ -192,6 +192,17 @@ test("run-scoped credentials differ per run, stay out of the fingerprint and nev
   assert.deepEqual({ ...process.env }, before);
 });
 
+test("credentials the user put in env are redacted from logs and the engine's stderr file, whatever the key is called", async (t) => {
+  const extra = "db=postgres://user:urlpass-synthetic@db.local/app pw=pw-synthetic-9X auth=Basic c3ludGhldGlj-synthetic";
+  const harness = await makeAcpHarness(t, {}, { FAKE_STDERR_ECHO: "1", FAKE_ECHO_EXTRA: extra, DATABASE_URL: "postgres://user:urlpass-synthetic@db.local/app", MY_PASSWD: "pw-synthetic-9X", AUTHORIZATION: "Basic c3ludGhldGlj-synthetic" });
+  const { result, logs } = await runAcp(harness, { runId: "run-redact" });
+  for (const secret of ["urlpass-synthetic", "pw-synthetic-9X", "c3ludGhldGlj-synthetic"]) {
+    assert.ok(!logs.join("").includes(secret), `${secret} in logs`);
+    assert.ok(!JSON.stringify(result).includes(secret), `${secret} in the result`);
+    assert.deepEqual(await filesContaining(path.join(harness.root, "paperclip"), secret), [], `${secret} on disk`);
+  }
+});
+
 test("an MCP server that leaves the run's list is not passed on, and Vibe's own config is not written", async (t) => {
   const harness = await makeAcpHarness(t);
   await fs.writeFile(path.join(harness.vibeHome, "config.toml"), "# user-owned\n");

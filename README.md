@@ -88,7 +88,7 @@ Alternatively, inject `MISTRAL_API_KEY` or another supported provider credential
 
 Set `executionEngine: "acp-experimental"` to run an agent through the shared Paperclip ACP engine and `vibe-acp` (3.2.8 or a later 3.2 patch) instead of the Vibe CLI. The default is `"cli"` and is unchanged. `acpCommand` (default `vibe-acp`) names the executable. Existing CLI sessions are never resumed over ACP and the reverse, so switching engines starts a fresh session.
 
-This is a prototype, not a migration. It fails closed, before any model call, for settings it cannot apply and verify: `approvalPolicy: smart-approve`, `maxPrice`, `maxTokens` and `agent`. It does not apply `trustWorkspace`. Mode, model, thinking and `maxTurns` are applied and read back before the first prompt. See [docs/acp-prototype.md](docs/acp-prototype.md) for the parity matrix, evidence, known gaps and recommendation.
+This is a prototype, not a migration. It fails closed, before any model call, for settings it cannot apply and verify: `approvalPolicy: smart-approve`, `maxPrice`, `maxTokens` and `agent`. It does not apply `trustWorkspace`. Mode, model and thinking are applied and read back before the first prompt; `maxTurns` is applied and Vibe's acceptance is checked, but not read back. See [docs/acp-prototype.md](docs/acp-prototype.md) for the parity matrix, evidence, known gaps and recommendation.
 
 The opt-in scenarios against a real `vibe-acp` use a local fake model and MCP server (no network or account). They are not part of `npm test`:
 

@@ -11,7 +11,7 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 | Piece | File | Job |
 | --- | --- | --- |
 | Executor | `src/server/acp/execute.ts` | One end-to-end deadline, home and skill setup, per-run credentials, retry on proof, cleanup |
-| Wire guard | `src/server/acp/guard.ts` | Sits on the stdio between the engine and `vibe-acp`. Refuses prompts until mode, model, thinking and max turns are applied and read back |
+| Wire guard | `src/server/acp/guard.ts` | Sits on the stdio between the engine and `vibe-acp`. Refuses prompts until mode, model, thinking and max turns are applied (mode, model and thinking are read back; max turns is only accepted or rejected) |
 | Launcher | `src/server/acp/launch.ts`, `launch-env.ts` | Starts the agent detached with run-scoped env through the engine's `spawnAgent` seam |
 | Result mapper | `src/server/acp/result.ts` | Maps ACP outcomes to Paperclip errors, session state and usage completeness |
 | Reaper | `src/server/acp/reap.ts` | SIGTERM, then SIGKILL, of the agent's process group (the engine does not reap tool grandchildren) |
@@ -38,7 +38,8 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 - No process-global env mutation: tested with `process.env` before/after (fake).
 - Host credential leak: `assertNoHostAcpxAuthEnvironment` plus an allowlisted engine config (`runtimeMcp` is omitted so MCP has a single delivery channel). Fake test `no host credential leak` checks the agent's env hash.
 - Explicit home, atomic/private materialization and cleanup: reuses the CLI path's `ensureDedicatedVibeHome` and `syncSkillsForRun` (shared code, so shared tests). Real `home` scenario: an explicit home's config is byte-identical after a run; a dedicated home is created `0700`. `env.VIBE_HOME` set by the user is refused.
-- **Not verified:** the real Paperclip gateway. No provisioned test path exists, and my run's own token was deliberately not used. The local MCP server stands in for the gateway; token semantics (rotation, revocation) are proven against that, not against Paperclip's issuer.
+- Explicit-home MCP config (real, `mcp-config`): `VIBE_MCP_SERVERS` is merged with servers already in the home's `config.toml`, not substituted for them. A server the user configured keeps working (and keeps its own credentials); the adapter neither controls nor revokes it. Only the run-scoped Paperclip server is time-limited.
+- **Not verified:** the real Paperclip gateway. No gateway test path was provisioned for this task, and the author's own run token was deliberately not used. One has been requested from Patchbay on the task. The local MCP server stands in for the gateway; token semantics (rotation, revocation) are proven against that, not against Paperclip's issuer.
 - Fail closed where a seam is missing: see "Known gaps".
 
 ### 3. Session and policy safety
@@ -48,7 +49,7 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 - No replay after uncertain side effects: `executionRecovery` is dropped whenever a prompt was forwarded; real `cancel` and `errors` scenarios assert no replay marker.
 - Overlap guard: Vibe returns `-31011` for a session open elsewhere; mapped to `vibe_session_busy`, session and params kept (fake + real `overlap`).
 - Legacy-session transition: CLI-shaped session params are ignored by ACP (and recorded as `legacySessionIgnored`); ACP-shaped params are never resumed by the CLI (`test/execute.test.ts`, `test/session.test.ts`, fake).
-- Mode, model, thinking, max turns applied and verified before dispatch: the guard holds the `session/new|load|resume` response while it sends `session/set_config_option` and reads each value back; the engine's own `set_mode`/`set_config_option` calls for mode and max turns are blocked; `session/prompt` is refused for any session not verified in this process. Real `basic`/`policy`: Vibe reports the applied mode and thinking; changing the policy on an existing session takes effect both ways (`ask` and `auto-approve`) and is observed through tool execution.
+- Mode, model, thinking, max turns applied before dispatch: the guard holds the `session/new|load|resume` response while it sends `session/set_config_option`. Mode, model and thinking are read back and must match. `max_turns` is not advertised by Vibe and has no readback, so it is checked only as accepted (a rejection fails setup); that it is enforced is shown by the real `max_turns=1` scenario, not by the guard. the engine's own `set_mode`/`set_config_option` calls for mode and max turns are blocked; `session/prompt` is refused for any session not verified in this process. Real `basic`/`policy`: Vibe reports the applied mode and thinking; changing the policy on an existing session takes effect both ways (`ask` and `auto-approve`) and is observed through tool execution.
 - Capabilities: version and capabilities are checked at `initialize`.
 - Single end-to-end deadline, cancellation, descendant cleanup: one `AbortController` combines the host signal and one timer. Fake and real tests cover deadline during a slow turn (real: 8.9 s run), cancel during setup, cancel mid-stream (`cancelled`, incomplete usage, session resumes afterwards), and a grandchild shell process that is reaped (0 left in the workspace).
 
@@ -79,14 +80,14 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 | Capability | CLI engine | ACP experimental | Notes |
 | --- | --- | --- | --- |
 | Session resume | Yes | Yes, guarded | ACP records live in `vibe-acp-state/<company>/<agent>` and Vibe's home |
-| Missing-session recovery | Verified stderr + export | Verified wire error naming the session | ACP is stricter and simpler |
+| Missing-session recovery | Verified stderr + export (`retry.ts`) | Verified wire error naming the session | Both retry once on proof |
 | Overlap | Not distinguished from other failures | `vibe_session_busy` | Not tested on the CLI path |
 | `ask` / `accept-edits` / `auto-approve` | Yes | Yes, applied and read back | |
 | `smart-approve` | Yes | **No** (fail closed) | Not offered over ACP in 3.2.8 |
 | Interactive approval | Denied headless | Denied (`deny-all`) | Same outcome |
 | Model, thinking | Flags | Applied and read back | |
 | `agent` profile | Yes | **No** (fail closed) | |
-| `maxTurns` | Yes | Yes | |
+| `maxTurns` | Yes | Yes, accepted by Vibe, no readback | Enforcement shown by the real `max_turns=1` scenario |
 | `maxPrice`, `maxTokens` | Yes | **No** (fail closed) | Not enforceable over ACP 3.2.8 |
 | `enabledTools` / `disabledTools` | Flags | Env layer; enforced at call time | Tools are still offered to the model but refused when called |
 | `trustWorkspace` | `--trust` | **Not applied** | Workspace runs untrusted; project config and skills are ignored. Status is recorded |
@@ -95,8 +96,8 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 | Titles | Not changed by the adapter | Disabled | |
 | Usage | From export | From prompt result; completeness flagged | Cancelled runs are marked incomplete |
 | Cancellation | Process group | Process group, plus engine cancel | Verified with grandchild processes |
-| 429 | Vibe retries | Vibe retries, ends at deadline | Same |
-| Quota exhaustion | Parsed from export | Structured `-31001` | |
+| 429 | Not tested; the CLI path classifies output matching `rate limit` as `provider_quota` after exit | Vibe retries, ends at the deadline as `vibe_timeout` | Different outcomes; CLI behavior not run |
+| Quota exhaustion | Text match on output (`src/server/execute.ts` `errorFamily`), no reset time | Structured `-31001` with `retryNotBefore` | CLI side read from code, not run |
 | Readiness probe | Version and flags | `initialize` only | No auth check |
 | Transcript UI | `ui-parser` | Same file, delegates `acpx.*` lines | |
 
@@ -111,14 +112,16 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 7. The `acpx/runtime` module is not resolvable through the shared package's exports; the adapter resolves it with `createRequire` from the engine's own location (a tripwire test fails if upstream changes this).
 8. Vibe 3.2.8 reaches MCP tools only through its "code mode" (`search_tool_functions`, `run_typescript`); this is Vibe's behavior, not the adapter's, and may change.
 9. Vibe may write `trusted_folders.toml` into its own home.
+10. MCP servers in an explicit home's own `config.toml` stay active alongside the run-scoped ones (merged, not replaced).
+11. Environment values are redacted from logs, the result and the engine's stderr file by key name (the CLI engine's `redactEnvForLogs` rule), by URL password and by common token shapes. A secret under an innocuous key name that never appears as `key=value` is not detected.
 
 ## Net maintenance burden (estimate)
 
 Counted from source lines:
 
-- Added for ACP: about 1,030 lines under `src/server/acp/` (guard 394, executor 237, result 134, launch/probe/reap/settings about 270), a 174-line vendored UI parser, and small edits to config, session codec, dispatch, `test.ts`.
+- Added for ACP: about 1,110 lines under `src/server/acp/` (guard 402, executor 281, result 134, settings 102, launch 65, probe 47, reap 41, launch-env 38), a vendored 175-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (1,375 source lines added in total).
 - CLI code that ACP could replace if the CLI were retired: execute (432), retry (184), parse (154), runtime (123), cancellation (155): about 1,050 lines. Skills, home and session-state code (about 1,600 lines) is shared and stays.
-- So **while both engines exist the cost is purely additive (about +1,200 lines of source and about +1,400 of tests/fixtures)**. If the CLI were retired the source would be roughly neutral, not smaller, because the guard, launcher and reaper replace the CLI's own process, retry and parsing code.
+- So **while both engines exist the cost is purely additive (about +1,375 lines of source and about +1,490 of tests, fixtures and real-Vibe scripts)**. If the CLI were retired the source would be roughly neutral, not smaller, because the guard, launcher and reaper replace the CLI's own process, retry and parsing code.
 - Added coupling: a pinned SDK/`acpx` pair and the Vibe ACP wire behavior (error codes, `set_config_option` names and string-typed values, `VIBE_*` env layer). Each Vibe minor release needs a rerun of `test/real/` (a few minutes, local only).
 - The main saving the shared engine offers (maintained ACP transport, session records, transcript format) is real but small next to the guard code the adapter still needs for safety.
 
@@ -127,7 +130,13 @@ Counted from source lines:
 - **Do not migrate.** Keep the CLI as the default. The ACP path works and is safe in the cases tested, but it does not yet cover the CLI's policy surface (`smart-approve`, price and token bounds, agent profiles, workspace trust), and it did not reduce code.
 - Keep the opt-in prototype behind `executionEngine` only if someone needs run-scoped MCP credentials or overlap detection; otherwise it can be dropped from `main` and kept as a branch.
 - Before any live use: a provisioned Mistral test account for a bounded live probe, and a provisioned Paperclip gateway path for the real token lifecycle.
-- Backlog #11-#15 under this prototype: #11 (fresh prompt versus delta, guarded recovery) is solved in ACP by the engine plus the guard and does not need CLI work; #12 (skills reconciliation) is independent of the engine and stays valid; #13 (readiness probe) can use the `initialize` probe for ACP only; #14 (model and thinking verified at setup) is solved in ACP by readback and has no CLI equivalent; #15 (structured warnings) needs upstream passthrough of `error.data` to be clean. #16 (home isolation) is retained as is. If the decision is not to migrate, continue #11-#15 on the CLI path.
+- Backlog, given "do not migrate": **keep all of #11-#15 on the CLI path**; none is made unnecessary, and the prototype shows how little of them it can borrow.
+  - #11 (render a full wake prompt when a missing-session retry starts fresh): still needed on the CLI. The ACP path gets it from the shared engine (a fresh session after the guarded retry receives the full prompt; fake and real `recovery`), which is evidence for the design but not code the CLI can reuse.
+  - #12 (declare the requirement for materialized runtime skills): independent of the engine; ACP calls the same `syncSkillsForRun`.
+  - #13 (environment diagnostics that validate authentication): the ACP probe checks `initialize` only and reports authentication as "not checked", so it does not answer #13 for either engine.
+  - #14 (model and thinking only when creating a session): ACP applies and reads back both on every session open, which is a different design; the CLI still needs its own change.
+  - #15 (structured warnings from `export.json`): ACP has no `export.json`; its structured errors come from the wire and the engine drops `error.data` (an upstream need).
+  - #16 (home isolation, already merged) is reused unchanged.
 
 ## Upstream needs
 

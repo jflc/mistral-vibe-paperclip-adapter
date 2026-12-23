@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { redactDiagnosticText, type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
-import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
+import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey, redactEnvForLogs } from "@paperclipai/adapter-utils/server-utils";
 import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
 import { parseAcpSessionParams } from "../session.js";
 import { syncSkillsForRun } from "../skills.js";
@@ -44,15 +44,30 @@ function startDeadline(parent: AbortSignal | undefined, timeoutSec: number) {
   };
 }
 
-/** Credentials this run holds besides the MCP tokens: the Paperclip run token and secret-looking env values. */
+/**
+ * Credentials this run holds besides the MCP tokens: the Paperclip run token
+ * and the env values the CLI engine's own log redaction treats as secret.
+ */
 function secretValues(ctx: AdapterExecutionContext, config: VibeAdapterConfig): string[] {
-  const configured = Object.entries(config.env).filter(([key]) => /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(key)).map(([, value]) => value);
-  return [...(ctx.authToken ? [ctx.authToken] : []), ...configured];
+  const shown = redactEnvForLogs(config.env);
+  const configured = Object.entries(config.env).filter(([key, value]) => shown[key] !== value).map(([, value]) => value);
+  return [...(ctx.authToken ? [ctx.authToken] : []), ...configured, ...Object.values(config.env).flatMap(urlPassword)];
 }
 
+/** The password inside `scheme://user:password@host`, which no key name gives away. */
+function urlPassword(value: string): string[] {
+  try {
+    const password = decodeURIComponent(new URL(value).password);
+    return password ? [password] : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Exact secret values first, then the shared pattern redaction (URL passwords, bearer tokens, `key=value`). */
 function redactor(secrets: readonly string[]) {
-  const values = secrets.filter((value) => value.length >= 8);
-  return (text: string) => values.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
+  const values = secrets.filter((value) => value.length >= 6);
+  return (text: string) => redactDiagnosticText(values.reduce((acc, value) => acc.split(value).join("[redacted]"), text));
 }
 
 /** The engine writes the agent's stderr below its state dir; keep run tokens out of it. */
