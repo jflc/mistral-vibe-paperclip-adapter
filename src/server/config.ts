@@ -20,7 +20,12 @@ const SAFE_PATH_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const APPROVAL_POLICIES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const;
 export type ApprovalPolicy = (typeof APPROVAL_POLICIES)[number];
 
+export const EXECUTION_ENGINES = ["cli", "acp-experimental"] as const;
+export type ExecutionEngine = (typeof EXECUTION_ENGINES)[number];
+
 export interface VibeAdapterConfig {
+  /** "cli" (default) runs `vibe --prompt`; "acp-experimental" is the opt-in prototype (src/server/acp). */
+  executionEngine: ExecutionEngine;
   cwd: string;
   command: string;
   /**
@@ -224,8 +229,13 @@ export function readConfig(value: Record<string, unknown>, scope: VibeHomeScope 
   if (!APPROVAL_POLICIES.includes(approvalPolicy)) {
     throw new Error(`approvalPolicy must be one of: ${APPROVAL_POLICIES.join(", ")}`);
   }
+  const executionEngine = asString(value.executionEngine, "cli") as ExecutionEngine;
+  if (!EXECUTION_ENGINES.includes(executionEngine)) {
+    throw new Error(`executionEngine must be one of: ${EXECUTION_ENGINES.join(", ")}`);
+  }
   const explicitHome = asString(value.vibeHome, "").trim();
   return {
+    executionEngine,
     cwd: expandHome(cwd),
     command: asString(value.command, "vibe").trim() || "vibe",
     vibeHome: explicitHome ? expandHome(explicitHome) : scope ? defaultVibeHome(scope) : "",

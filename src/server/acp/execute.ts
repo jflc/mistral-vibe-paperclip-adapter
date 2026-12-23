@@ -1,0 +1,240 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
+import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
+import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
+import { parseAcpSessionParams } from "../session.js";
+import { syncSkillsForRun } from "../skills.js";
+import { UnsupportedExecutionTargetError, unsupportedExecutionTargetMessage } from "../target.js";
+import { createEvidence, type AcpEvidence } from "./guard.js";
+import { guardedRuntimeFactory, loadCreateAcpRuntime } from "./launch.js";
+import { buildVibeLaunchEnv } from "./launch-env.js";
+import { isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
+import { mapAcpResult } from "./result.js";
+import { reapProcessGroups, type ReapReport } from "./reap.js";
+
+const MISTRAL_BILLING = { provider: "mistral", biller: "mistral" } as const;
+
+/**
+ * One end-to-end bound over the whole run: preflight, handshake, turn and
+ * cleanup requests. It combines the host's cancellation with a single timer,
+ * and records which of the two ended the run.
+ */
+function startDeadline(parent: AbortSignal | undefined, timeoutSec: number) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort(parent?.reason);
+  parent?.addEventListener("abort", onParentAbort, { once: true });
+  if (parent?.aborted) controller.abort(parent.reason);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("timeout"));
+  }, timeoutSec * 1000);
+  return {
+    signal: controller.signal,
+    /** The deadline fired and the host had not cancelled. */
+    get timedOut() {
+      return timedOut && !parent?.aborted;
+    },
+    dispose() {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+/** Credentials this run holds besides the MCP tokens: the Paperclip run token and secret-looking env values. */
+function secretValues(ctx: AdapterExecutionContext, config: VibeAdapterConfig): string[] {
+  const configured = Object.entries(config.env).filter(([key]) => /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(key)).map(([, value]) => value);
+  return [...(ctx.authToken ? [ctx.authToken] : []), ...configured];
+}
+
+function redactor(secrets: readonly string[]) {
+  const values = secrets.filter((value) => value.length >= 8);
+  return (text: string) => values.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
+}
+
+/** The engine writes the agent's stderr below its state dir; keep run tokens out of it. */
+async function scrubRunStderr(stateDir: string, runId: string, redact: (text: string) => string): Promise<void> {
+  const file = path.join(stateDir, "run-stderr", `${runId}.log`);
+  try {
+    const text = await fs.readFile(file, "utf8");
+    const clean = redact(text);
+    if (clean !== text) await fs.writeFile(file, clean, { mode: 0o600 });
+  } catch {
+    // No stderr file, nothing to scrub.
+  }
+}
+
+function engineConfig(ctx: AdapterExecutionContext, config: VibeAdapterConfig, settings: AcpSettings): Record<string, unknown> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(config.env)) {
+    if (isForbiddenConfigEnvKey(key)) throw new Error(`Environment variable ${key} is managed by Paperclip`);
+    env[key] = value;
+  }
+  env.VIBE_HOME = config.vibeHome;
+  // An allowlist, never a spread of ctx.config: `agent` means a Vibe profile
+  // here but an ACP agent id in the engine, and the engine's own policy,
+  // timeout and warm-handle settings must not be user-controlled.
+  return {
+    agent: "custom",
+    agentCommand: settings.acpCommand,
+    mode: "persistent",
+    permissionMode: "deny-all",
+    nonInteractivePermissions: "deny",
+    // The adapter owns the single deadline; the engine's own timer stays off.
+    timeoutSec: 0,
+    graceSec: config.graceSec,
+    warmHandleIdleMs: 0,
+    cwd: config.cwd,
+    stateDir: settings.stateDir,
+    env,
+    ...(config.promptTemplate.trim() ? { promptTemplate: config.promptTemplate } : {}),
+  };
+}
+
+function setupError(error: unknown, code = "vibe_adapter_setup_error"): AdapterExecutionResult {
+  return {
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    errorMessage: error instanceof Error ? error.message : String(error),
+    errorCode: error instanceof UnsupportedExecutionTargetError ? "unsupported_execution_target" : code,
+    errorFamily: "configuration",
+    clearSession: false,
+  };
+}
+
+/** Stopped before the engine started anything: replay is safe. */
+function stoppedBeforeStart(timedOut: boolean, timeoutSec: number): AdapterExecutionResult {
+  return {
+    exitCode: null,
+    signal: null,
+    timedOut,
+    errorCode: timedOut ? "vibe_timeout" : "cancelled",
+    errorMessage: timedOut ? `Vibe timed out after ${timeoutSec} seconds` : "Stopped before provider startup",
+    errorFamily: null,
+    executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    clearSession: false,
+  };
+}
+
+export async function executeAcp(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  try {
+    return await executeAcpInternal(ctx);
+  } catch (error) {
+    return setupError(error);
+  }
+}
+
+async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const targetError = unsupportedExecutionTargetMessage(ctx.executionTarget, ctx.executionTransport?.remoteExecution);
+  if (targetError) throw new UnsupportedExecutionTargetError(targetError);
+  await ctx.onCancellationReady?.();
+
+  const scope = { agentId: ctx.agent.id, companyId: ctx.agent.companyId };
+  const config = readConfig(ctx.config, scope);
+  const settings = readAcpSettings(config, ctx.config, scope);
+  const deadline = startDeadline(ctx.signal, config.timeoutSec);
+  const evidence: AcpEvidence = createEvidence();
+  try {
+    const stopped = () => deadline.signal.aborted;
+    if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
+    await ensureAbsoluteDirectory(config.cwd);
+    await fs.mkdir(settings.stateDir, { recursive: true, mode: 0o700 });
+    // Before any Vibe process, so none runs in a home that is not yet private.
+    if (await ensureDedicatedVibeHome(config)) {
+      await ctx.onLog("stderr", `[paperclip-vibe] Using dedicated Vibe home ${config.vibeHome}\n`);
+    }
+    if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
+    // The reconciler takes the per-home lock and checks its postconditions
+    // before returning; selected skills are not given to the engine, because
+    // for a custom agent they would only change its session fingerprint.
+    await syncSkillsForRun(ctx.config, ctx.onLog, scope);
+    if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
+
+    const launch = buildVibeLaunchEnv({
+      enabledTools: config.enabledTools,
+      disabledTools: config.disabledTools,
+      mcpServers: ctx.runtimeMcp?.getServers() ?? [],
+    });
+    const redact = redactor([...launch.secrets, ...secretValues(ctx, config)]);
+    const createAcpRuntime = await loadCreateAcpRuntime();
+    const hasMcp = (ctx.runtimeMcp?.getServers().length ?? 0) > 0;
+    const { runtimeMcp: _runtimeMcp, ...base } = ctx;
+
+    const agentGroups = new Set<number>();
+    const attempt = async (stored: Record<string, unknown> | null) => {
+      const evidence = createEvidence();
+      const executor = createAcpxEngineExecutor({
+        createRuntime: guardedRuntimeFactory(createAcpRuntime, {
+          evidence,
+          launchEnv: launch.env,
+          onAgentSpawn: (pid) => agentGroups.add(pid),
+          policy: {
+            approvalMode: settings.approvalMode,
+            model: config.model,
+            thinking: config.thinking,
+            maxTurns: config.maxTurns,
+            requiresMcp: hasMcp,
+            isSupportedVersion: isSupportedVibeAcpVersion,
+          },
+        }),
+        warmHandles: new Map(),
+        resolveBillingIdentity: (run) => {
+          const key = (run.config.env as Record<string, unknown> | undefined)?.MISTRAL_API_KEY;
+          return { ...MISTRAL_BILLING, billingType: typeof key === "string" && key.trim() ? "metered_api" : "unknown" };
+        },
+      });
+      const engineCtx: AdapterExecutionContext = {
+        ...base,
+        config: engineConfig(ctx, config, settings),
+        runtime: { ...ctx.runtime, sessionParams: stored, sessionId: null },
+        signal: deadline.signal,
+        onLog: (stream, chunk) => ctx.onLog(stream, redact(chunk)),
+      };
+      return { result: await executor(engineCtx), evidence };
+    };
+
+    // Only an ACP-shaped stored session can resume; a CLI session id is not
+    // handed over, so switching engines starts fresh with the full prompt.
+    const storedParams = parseAcpSessionParams(ctx.runtime.sessionParams);
+    let { result, evidence } = await attempt(storedParams);
+    // The engine does not recover from a missing session. Vibe's own "not
+    // found" for exactly this id, before any prompt left, is the only reason
+    // to start a fresh session: the full prompt and handoff are rebuilt.
+    let recoveredSessionId: string | null = null;
+    if (
+      storedParams &&
+      evidence.missingSessionId !== null &&
+      evidence.missingSessionId === storedParams.acpSessionId &&
+      !evidence.promptForwarded &&
+      !deadline.signal.aborted
+    ) {
+      recoveredSessionId = evidence.missingSessionId;
+      await ctx.onLog("stderr", "[paperclip-vibe] The stored Vibe session no longer exists; starting a fresh session\n");
+      ({ result, evidence } = await attempt(null));
+    }
+    await scrubRunStderr(settings.stateDir, ctx.runId, redact);
+    // Whatever the agent's tools left behind goes with the run.
+    const reaped = await reapProcessGroups(agentGroups, Math.max(1, config.graceSec) * 1000);
+    if (reaped.found > 0) {
+      await ctx.onLog("stderr", `[paperclip-vibe] Stopped ${reaped.found} leftover process group(s) after the run${reaped.survivors > 0 ? `; ${reaped.survivors} could not be stopped` : ""}\n`).catch(() => {});
+    }
+    return mapAcpResult(result, {
+      evidence,
+      config,
+      settings,
+      previousSession: storedParams,
+      deadlineTimedOut: deadline.timedOut,
+      hostCancelled: ctx.signal?.aborted === true,
+      redact,
+      legacySession: !storedParams && Boolean(ctx.runtime.sessionParams),
+      recoveredSessionId,
+      reaped,
+    });
+  } finally {
+    deadline.dispose();
+  }
+}

@@ -1,4 +1,5 @@
 import type { TranscriptEntry } from "@paperclipai/adapter-utils";
+import { parseAcpxStdoutLine } from "./acp-ui-parser.js";
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -32,6 +33,8 @@ export function createStdoutParser() {
     try {
       const message = record(JSON.parse(line));
       if (!message) return [{ kind: "stdout", ts, text: line }];
+      // The experimental ACP engine's lines; CLI lines carry a role instead.
+      if (typeof message.type === "string" && message.type.startsWith("acpx.")) return parseAcpxStdoutLine(line, ts);
       const role = message.role;
       if (role === "system") return [];
       if (role === "user") {

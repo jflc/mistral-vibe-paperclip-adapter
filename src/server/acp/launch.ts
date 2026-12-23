@@ -1,0 +1,65 @@
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
+import { assertNoHostAcpxAuthEnvironment, stockAcpRuntimeOptions } from "@paperclipai/adapter-utils/acpx-engine/stock-runtime-options";
+import { interpose, type AcpEvidence, type GuardPolicy } from "./guard.js";
+
+type EngineOptions = NonNullable<Parameters<typeof createAcpxEngineExecutor>[0]>;
+export type CreateRuntime = NonNullable<EngineOptions["createRuntime"]>;
+type RuntimeOptions = Parameters<CreateRuntime>[0];
+type CreateAcpRuntime = (options: never) => ReturnType<CreateRuntime>;
+
+/**
+ * The engine bundles `acpx` inside `@paperclipai/adapter-utils` and does not
+ * export a runtime factory, and the bare `acpx/runtime` specifier does not
+ * resolve from this package. Resolve it from the engine's own location, so the
+ * adapter and the engine share one copy and one set of error classes. An
+ * upstream export (or a `createRuntime` that wraps the stock one) would remove
+ * this; see docs/acp-prototype.md.
+ */
+export async function loadCreateAcpRuntime(): Promise<CreateAcpRuntime> {
+  const engineUrl = import.meta.resolve("@paperclipai/adapter-utils/acpx-engine/execute");
+  const resolved = createRequire(engineUrl).resolve("acpx/runtime");
+  const loaded = (await import(pathToFileURL(resolved).href)) as { createAcpRuntime?: CreateAcpRuntime };
+  if (typeof loaded.createAcpRuntime !== "function") throw new Error("acpx/runtime no longer exports createAcpRuntime");
+  return loaded.createAcpRuntime;
+}
+
+export interface GuardedLaunch {
+  policy: GuardPolicy;
+  evidence: AcpEvidence;
+  /**
+   * Environment for this run's Vibe process only: Vibe settings, run-scoped
+   * MCP tokens. It never reaches the engine's fingerprint, its saved session
+   * record or this process's own environment.
+   */
+  launchEnv: Record<string, string>;
+  /** Called with the pid of every agent process, which leads its own process group. */
+  onAgentSpawn: (pid: number) => void;
+}
+
+/**
+ * A `createRuntime` for the engine that starts Vibe with the run's launch
+ * environment and puts the wire guard on the child's stdio.
+ */
+export function guardedRuntimeFactory(createAcpRuntime: CreateAcpRuntime, launch: GuardedLaunch): CreateRuntime {
+  return (options: RuntimeOptions) => {
+    assertNoHostAcpxAuthEnvironment();
+    const launcher = (input: { command: string; args: readonly string[]; options: Parameters<typeof spawn>[2] }) => {
+      // The stock hook has already applied the engine's launch environment.
+      // The agent leads its own process group, so that whatever its tools
+      // leave behind can be stopped as a group (see reap.ts).
+      const child = spawn(input.command, [...input.args], {
+        ...input.options,
+        env: { ...input.options?.env, ...launch.launchEnv },
+        detached: process.platform !== "win32",
+      });
+      if (child.pid !== undefined) launch.onAgentSpawn(child.pid);
+      interpose(child, launch.policy, launch.evidence);
+      return child;
+    };
+    const { getRuntimeParentContext: _parentContext, ...stock } = stockAcpRuntimeOptions({ ...options, spawnAgent: launcher as never });
+    return createAcpRuntime(stock as never);
+  };
+}

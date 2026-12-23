@@ -1,0 +1,384 @@
+import type { ChildProcess } from "node:child_process";
+import { PassThrough, Writable } from "node:stream";
+
+/**
+ * Sits on the stdio pipe between the shared engine (acpx) and `vibe-acp`. It is
+ * the one place that sees both sides of the wire, so it enforces what the
+ * engine cannot: the approval mode and limits are applied and read back before
+ * the engine's `session/new|load|resume` call returns, a prompt is forwarded
+ * only for a session verified in this process, and a failed resume is never
+ * followed by a fresh session unless Vibe positively said the session is gone.
+ * It also keeps the structured evidence the engine drops (error data, usage).
+ */
+
+export const APPROVAL_MODES = ["ask", "accept-edits", "auto-approve"] as const;
+export type ApprovalMode = (typeof APPROVAL_MODES)[number];
+
+export interface GuardPolicy {
+  approvalMode: ApprovalMode;
+  /** Applied and read back when set. */
+  model: string;
+  thinking: string;
+  /** Applied as `max_turns`; Vibe does not advertise it, so it cannot be read back. */
+  maxTurns: number;
+  /** True when the engine supplies MCP servers, so the agent must support them. */
+  requiresMcp: boolean;
+  isSupportedVersion: (version: string) => boolean;
+  /** Bound on one guard request to Vibe. */
+  requestTimeoutMs?: number;
+}
+
+export interface PromptError {
+  code: number | null;
+  message: string;
+  data: Record<string, unknown> | null;
+}
+
+export interface AcpEvidence {
+  agentVersion: string | null;
+  /** Why setup was refused, when the guard refused it. */
+  setupFailure: string | null;
+  /** Set once a session was verified in this run. */
+  verifiedSessionId: string | null;
+  /** Vibe answered a resume of the requested id with "not found". */
+  missingSessionId: string | null;
+  /** Vibe says another process holds the session open. */
+  sessionBusy: boolean;
+  /** A prompt reached Vibe: its side effects are no longer knowable. */
+  promptForwarded: boolean;
+  promptBlocked: number;
+  stopReason: string | null;
+  promptUsage: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null;
+  promptError: PromptError | null;
+  cumulativeCostUsd: number | null;
+  trustStatus: string | null;
+  permissionRequests: number;
+  /** Mode, model and thinking Vibe reported after the guard set them. */
+  applied: { mode: string | null; model: string | null; thinking: string | null; maxTurns: number | null };
+}
+
+export function createEvidence(): AcpEvidence {
+  return {
+    agentVersion: null,
+    setupFailure: null,
+    verifiedSessionId: null,
+    missingSessionId: null,
+    sessionBusy: false,
+    promptForwarded: false,
+    promptBlocked: 0,
+    stopReason: null,
+    promptUsage: null,
+    promptError: null,
+    cumulativeCostUsd: null,
+    trustStatus: null,
+    permissionRequests: 0,
+    applied: { mode: null, model: null, thinking: null, maxTurns: null },
+  };
+}
+
+type Json = Record<string, unknown>;
+type Pending = { method: string; params: Json };
+
+const MISSING_SESSION_CODE = -32602;
+const SESSION_BUSY_CODE = -31011;
+const GUARD_ERROR_CODE = -32603;
+
+function record(value: unknown): Json | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+class LineSplitter {
+  private rest = "";
+  constructor(private readonly onLine: (line: string) => void) {}
+  push(chunk: Buffer | string): void {
+    this.rest += chunk.toString();
+    let index: number;
+    while ((index = this.rest.indexOf("\n")) >= 0) {
+      const line = this.rest.slice(0, index);
+      this.rest = this.rest.slice(index + 1);
+      if (line.trim()) this.onLine(line);
+    }
+  }
+}
+
+export class AcpWireGuard {
+  private readonly clientRequests = new Map<string, Pending>();
+  private readonly guardRequests = new Map<string, (message: Json) => void>();
+  private readonly verified = new Set<string>();
+  private guardSeq = 0;
+  private resumeFailedUnverified = false;
+  private closed = false;
+
+  constructor(
+    private readonly agentIn: NodeJS.WritableStream,
+    private readonly toClient: (line: string) => void,
+    private readonly policy: GuardPolicy,
+    readonly evidence: AcpEvidence,
+  ) {}
+
+  /** Bytes the engine wrote to the agent's stdin. */
+  fromClient(line: string): void {
+    let message: Json | null;
+    try {
+      message = record(JSON.parse(line));
+    } catch {
+      message = null;
+    }
+    if (!message) return this.forwardToAgent(line);
+    const method = typeof message.method === "string" ? message.method : null;
+    const id = message.id;
+    if (method && id !== undefined) this.clientRequests.set(JSON.stringify(id), { method, params: record(message.params) ?? {} });
+    if (method === "session/prompt") return this.clientPrompt(message, id);
+    if (method === "session/new" && this.resumeFailedUnverified) {
+      return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: "[paperclip-guard] refusing a fresh session: the resume failed without proof that the session is gone" });
+    }
+    // The engine has no business changing what the guard verified.
+    if (method === "session/set_mode" || (method === "session/set_config_option" && ["mode", "max_turns"].includes(String(record(message.params)?.configId)))) {
+      return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: `[paperclip-guard] ${method} is managed by the adapter` });
+    }
+    this.forwardToAgent(line);
+  }
+
+  /** Bytes the agent wrote to its stdout. */
+  fromAgent(line: string): void {
+    let message: Json | null;
+    try {
+      message = record(JSON.parse(line));
+    } catch {
+      message = null;
+    }
+    if (!message) return this.toClient(line);
+    const id = message.id;
+    const isResponse = id !== undefined && message.method === undefined;
+    if (isResponse) {
+      const key = JSON.stringify(id);
+      const waiter = this.guardRequests.get(key);
+      if (waiter) {
+        this.guardRequests.delete(key);
+        return waiter(message);
+      }
+      const pending = this.clientRequests.get(key);
+      this.clientRequests.delete(key);
+      if (pending) return void this.agentResponse(message, pending);
+    } else if (message.method === "session/update") {
+      this.observeUpdate(record(message.params));
+    } else if (message.method === "session/request_permission") {
+      this.evidence.permissionRequests += 1;
+    }
+    this.toClient(line);
+  }
+
+  /** The agent exited: nothing pending will be answered. */
+  close(): void {
+    this.closed = true;
+    for (const waiter of this.guardRequests.values()) waiter({ error: { code: GUARD_ERROR_CODE, message: "Vibe exited" } });
+    this.guardRequests.clear();
+  }
+
+  private forwardToAgent(line: string): void {
+    this.agentIn.write(line.endsWith("\n") ? line : `${line}\n`);
+  }
+
+  private replyToClient(id: unknown, error: { code: number; message: string }): void {
+    if (id === undefined) return;
+    this.clientRequests.delete(JSON.stringify(id));
+    this.toClient(JSON.stringify({ jsonrpc: "2.0", id, error }));
+  }
+
+  private clientPrompt(message: Json, id: unknown): void {
+    const sessionId = record(message.params)?.sessionId;
+    if (typeof sessionId !== "string" || !this.verified.has(sessionId)) {
+      this.evidence.promptBlocked += 1;
+      return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: "[paperclip-guard] no prompt is sent to a session that was not verified in this run" });
+    }
+    this.evidence.promptForwarded = true;
+    this.forwardToAgent(JSON.stringify(message));
+  }
+
+  private observeUpdate(params: Json | null): void {
+    const update = record(params?.update);
+    if (update?.sessionUpdate !== "usage_update") return;
+    const cost = finiteNumber(record(update.cost)?.amount);
+    if (cost !== null) this.evidence.cumulativeCostUsd = cost;
+  }
+
+  private async agentResponse(message: Json, pending: Pending): Promise<void> {
+    const error = record(message.error);
+    switch (pending.method) {
+      case "initialize": {
+        const failure = error ? null : this.checkInitialize(record(message.result));
+        if (failure) return this.refuse(message.id, failure);
+        break;
+      }
+      case "session/new":
+      case "session/load":
+      case "session/resume": {
+        if (error) this.observeSessionError(pending, error);
+        else return void (await this.establish(message, pending));
+        break;
+      }
+      case "session/prompt": {
+        this.observePrompt(message);
+        break;
+      }
+    }
+    this.toClient(JSON.stringify(message));
+  }
+
+  private refuse(id: unknown, reason: string): void {
+    this.evidence.setupFailure ??= reason;
+    this.toClient(JSON.stringify({ jsonrpc: "2.0", id, error: { code: GUARD_ERROR_CODE, message: `[paperclip-guard] ${reason}` } }));
+  }
+
+  private checkInitialize(result: Json | null): string | null {
+    const info = record(result?.agentInfo);
+    const version = typeof info?.version === "string" ? info.version : null;
+    this.evidence.agentVersion = version;
+    if (!version || !this.policy.isSupportedVersion(version)) {
+      return `Vibe ACP version ${version ?? "unknown"} is not a supported version`;
+    }
+    const capabilities = record(result?.agentCapabilities);
+    if (capabilities?.loadSession !== true) return "Vibe does not advertise session loading";
+    if (!record(record(capabilities.sessionCapabilities)?.resume)) return "Vibe does not advertise session resume";
+    if (this.policy.requiresMcp && record(capabilities.mcpCapabilities)?.http !== true) return "Vibe does not advertise HTTP MCP servers";
+    return null;
+  }
+
+  private observeSessionError(pending: Pending, error: Json): void {
+    if (pending.method === "session/new") return;
+    const code = finiteNumber(error.code);
+    const requested = pending.params.sessionId;
+    const data = record(error.data);
+    const message = typeof error.message === "string" ? error.message : "";
+    if (code === SESSION_BUSY_CODE) {
+      this.evidence.sessionBusy = true;
+    } else if (
+      code === MISSING_SESSION_CODE &&
+      typeof requested === "string" &&
+      (data?.session_id === requested || message.includes(requested))
+    ) {
+      this.evidence.missingSessionId = requested;
+      return;
+    }
+    // Any other failure leaves the session's state unknown.
+    this.resumeFailedUnverified = true;
+  }
+
+  private async establish(message: Json, pending: Pending): Promise<void> {
+    const result = record(message.result);
+    const sessionId = pending.method === "session/new" ? result?.sessionId : pending.params.sessionId;
+    if (typeof sessionId !== "string" || !sessionId) return this.refuse(message.id, "Vibe returned no session id");
+    const failure = await this.enforce(sessionId);
+    if (failure) return this.refuse(message.id, failure);
+    this.evidence.trustStatus = typeof record(record(result?._meta)?.workspace_trust)?.status === "string"
+      ? String(record(record(result?._meta)?.workspace_trust)?.status)
+      : null;
+    this.evidence.verifiedSessionId = sessionId;
+    this.verified.add(sessionId);
+    this.toClient(JSON.stringify(message));
+  }
+
+  /** Sets and reads back the policy. Returns why it failed, or null. */
+  private async enforce(sessionId: string): Promise<string | null> {
+    const { policy, evidence } = this;
+    const steps: Array<{ configId: string; value: string; readBack: boolean }> = [
+      { configId: "mode", value: policy.approvalMode, readBack: true },
+      ...(policy.model ? [{ configId: "model", value: policy.model, readBack: true }] : []),
+      ...(policy.thinking ? [{ configId: "thinking", value: policy.thinking, readBack: true }] : []),
+      { configId: "max_turns", value: String(policy.maxTurns), readBack: false },
+    ];
+    for (const step of steps) {
+      const response = await this.guardRequest("session/set_config_option", { sessionId, configId: step.configId, value: step.value });
+      const error = record(response.error);
+      if (error) return `Vibe rejected ${step.configId}=${step.value}: ${String(error.message ?? "error").slice(0, 200)}`;
+      if (step.readBack) {
+        const options = Array.isArray(record(response.result)?.configOptions) ? (record(response.result)!.configOptions as unknown[]) : [];
+        const current = options.map(record).find((option) => option?.id === step.configId)?.currentValue;
+        if (current !== step.value) return `Vibe reports ${step.configId}=${String(current)} instead of ${step.value}`;
+        if (step.configId === "mode") evidence.applied.mode = step.value;
+        if (step.configId === "model") evidence.applied.model = step.value;
+        if (step.configId === "thinking") evidence.applied.thinking = step.value;
+      } else {
+        evidence.applied.maxTurns = policy.maxTurns;
+      }
+    }
+    return null;
+  }
+
+  private guardRequest(method: string, params: Json): Promise<Json> {
+    const id = `paperclip-guard-${++this.guardSeq}`;
+    return new Promise((resolve) => {
+      if (this.closed) return resolve({ error: { code: GUARD_ERROR_CODE, message: "Vibe exited" } });
+      const timer = setTimeout(() => {
+        this.guardRequests.delete(JSON.stringify(id));
+        resolve({ error: { code: GUARD_ERROR_CODE, message: `${method} timed out` } });
+      }, this.policy.requestTimeoutMs ?? 30_000);
+      this.guardRequests.set(JSON.stringify(id), (response) => {
+        clearTimeout(timer);
+        resolve(response);
+      });
+      this.forwardToAgent(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    });
+  }
+
+  private observePrompt(message: Json): void {
+    const error = record(message.error);
+    if (error) {
+      this.evidence.promptError = {
+        code: finiteNumber(error.code),
+        message: typeof error.message === "string" ? error.message : "",
+        data: record(error.data),
+      };
+      return;
+    }
+    const result = record(message.result);
+    if (typeof result?.stopReason === "string") this.evidence.stopReason = result.stopReason;
+    const usage = record(result?.usage);
+    if (usage) {
+      this.evidence.promptUsage = {
+        inputTokens: finiteNumber(usage.inputTokens),
+        outputTokens: finiteNumber(usage.outputTokens),
+        totalTokens: finiteNumber(usage.totalTokens),
+      };
+    }
+  }
+}
+
+/**
+ * Replaces the child's stdin and stdout with guarded pipes. The engine's ACP
+ * client only reads them through the `ChildProcess` it was handed, so the
+ * guard needs no separate process and its policy and evidence never leave the
+ * run's own closure.
+ */
+export function interpose(child: ChildProcess, policy: GuardPolicy, evidence: AcpEvidence): AcpWireGuard {
+  const agentIn = child.stdin!;
+  const agentOut = child.stdout!;
+  const clientOut = new PassThrough();
+  const guard = new AcpWireGuard(agentIn, (line) => void clientOut.write(`${line}\n`), policy, evidence);
+  const fromClient = new LineSplitter((line) => guard.fromClient(line));
+  const fromAgent = new LineSplitter((line) => guard.fromAgent(line));
+  const clientIn = new Writable({
+    write(chunk, _encoding, callback) {
+      fromClient.push(chunk);
+      callback();
+    },
+    final(callback) {
+      agentIn.end();
+      callback();
+    },
+    destroy(error, callback) {
+      agentIn.end();
+      callback(error);
+    },
+  });
+  agentOut.on("data", (chunk) => fromAgent.push(chunk));
+  agentOut.on("end", () => clientOut.end());
+  child.once("exit", () => guard.close());
+  Object.defineProperty(child, "stdin", { value: clientIn, configurable: true });
+  Object.defineProperty(child, "stdout", { value: clientOut, configurable: true });
+  return guard;
+}

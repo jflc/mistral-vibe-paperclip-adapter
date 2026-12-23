@@ -1,0 +1,134 @@
+import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import type { VibeAdapterConfig } from "../config.js";
+import type { AcpEvidence } from "./guard.js";
+import type { ReapReport } from "./reap.js";
+import type { AcpSettings } from "./settings.js";
+
+export interface MapInput {
+  evidence: AcpEvidence;
+  config: VibeAdapterConfig;
+  settings: AcpSettings;
+  /** The ACP session this run was asked to resume, if any. */
+  previousSession: Record<string, unknown> | null;
+  deadlineTimedOut: boolean;
+  hostCancelled: boolean;
+  redact: (text: string) => string;
+  /** Stored params were CLI-shaped, so a fresh ACP session was started. */
+  legacySession: boolean;
+  /** The stored session Vibe reported missing, replaced by a fresh one. */
+  recoveredSessionId: string | null;
+  reaped: ReapReport;
+}
+
+function resetTime(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const time = Date.parse(value);
+  return Number.isNaN(time) ? null : new Date(time).toISOString();
+}
+
+/**
+ * Classifies Vibe's structured prompt error. The engine drops `error.data`,
+ * so quota with a reset time, rate limits and configuration or credential
+ * errors are told apart here, from the wire.
+ */
+function classifyPromptError(evidence: AcpEvidence): Partial<AdapterExecutionResult> | null {
+  const error = evidence.promptError;
+  if (!error) return null;
+  if (error.code === -31001) {
+    if (error.data?.reason === "usage_limit") {
+      return { errorCode: "vibe_usage_limit", errorFamily: "provider_quota", retryNotBefore: resetTime(error.data.resetAt) };
+    }
+    return { errorCode: "vibe_rate_limited", errorFamily: "transient_upstream" };
+  }
+  if (error.code === -31002) return { errorCode: "vibe_config_error", errorFamily: "configuration" };
+  if (error.code === -32000) return { errorCode: "vibe_auth_error", errorFamily: "configuration" };
+  return null;
+}
+
+/**
+ * Applies what the guard saw to the engine's result. The guard's evidence wins
+ * over the engine: a run is a success only if Vibe's session was verified, a
+ * prompt was forwarded and Vibe answered it.
+ */
+export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): AdapterExecutionResult {
+  const { evidence, config, redact } = input;
+  const out: AdapterExecutionResult = { ...result };
+  const engineSucceeded = out.exitCode === 0 && !out.errorMessage && !out.errorCode;
+
+  if (input.hostCancelled) {
+    Object.assign(out, { errorCode: "cancelled", errorMessage: "Run cancelled by operator", errorFamily: null, timedOut: false });
+  } else if (input.deadlineTimedOut) {
+    Object.assign(out, { errorCode: "vibe_timeout", errorMessage: `Vibe timed out after ${config.timeoutSec} seconds`, errorFamily: null, timedOut: true });
+  } else if (evidence.setupFailure) {
+    Object.assign(out, { exitCode: 1, errorCode: "vibe_acp_setup_refused", errorMessage: evidence.setupFailure, errorFamily: "configuration" });
+  } else if (evidence.promptError) {
+    const classified = classifyPromptError(evidence);
+    Object.assign(out, { exitCode: 1 }, classified);
+    if (!out.errorMessage) out.errorMessage = evidence.promptError.message;
+  } else if (evidence.stopReason === "max_turn_requests") {
+    Object.assign(out, { exitCode: 1, errorCode: "vibe_turn_limit", errorMessage: `Vibe stopped at the turn limit (${config.maxTurns})`, errorFamily: null });
+  } else if (engineSucceeded && (!evidence.verifiedSessionId || !evidence.promptForwarded || !evidence.stopReason)) {
+    // The shared engine reported success without the guard having seen a
+    // verified session answer a prompt.
+    Object.assign(out, {
+      exitCode: 1,
+      errorCode: "vibe_acp_unverified_run",
+      errorMessage: "The run finished without a verified Vibe session answering a prompt",
+      errorFamily: "configuration",
+    });
+  }
+  if (out.errorMessage) out.errorMessage = redact(out.errorMessage);
+  if (typeof out.summary === "string") out.summary = redact(out.summary);
+
+  // Session: a session held open elsewhere is healthy and must not be cleared.
+  if (evidence.sessionBusy) {
+    out.clearSession = false;
+    out.errorMessage = "The Vibe session is open in another process";
+    out.errorCode = "vibe_session_busy";
+    out.errorFamily = null;
+    if (input.previousSession) {
+      out.sessionParams = { ...input.previousSession };
+    }
+  }
+
+  // Without proof that Vibe lost the session, a failed resume keeps it:
+  // clearing on a transient error would orphan a healthy conversation.
+  if (input.previousSession && !evidence.promptForwarded && evidence.missingSessionId === null && out.errorCode) {
+    out.clearSession = false;
+    out.sessionParams = { ...input.previousSession };
+  }
+
+  // Replay is only safe when no prompt reached Vibe.
+  if (evidence.promptForwarded) delete out.executionRecovery;
+
+  // Usage the engine could not attribute (for example identical token counts
+  // on two runs) comes from Vibe's own prompt result.
+  if (!out.usage && evidence.promptUsage && evidence.promptUsage.inputTokens !== null && evidence.promptUsage.outputTokens !== null) {
+    out.usage = { inputTokens: evidence.promptUsage.inputTokens, outputTokens: evidence.promptUsage.outputTokens };
+    out.usageBasis = "per_run";
+  }
+  // Without Vibe's answer to the prompt, what it billed is not known.
+  // A stopped turn may have a model request in flight that Vibe never reports.
+  const interrupted = input.hostCancelled || input.deadlineTimedOut || evidence.stopReason === "cancelled";
+  out.usageComplete = !evidence.promptForwarded || (evidence.promptUsage !== null && !interrupted);
+
+  out.resultJson = {
+    ...(out.resultJson ?? {}),
+    acp: {
+      agentVersion: evidence.agentVersion,
+      verifiedSession: evidence.verifiedSessionId !== null,
+      applied: evidence.applied,
+      promptForwarded: evidence.promptForwarded,
+      promptBlocked: evidence.promptBlocked,
+      stopReason: evidence.stopReason,
+      workspaceTrust: evidence.trustStatus,
+      permissionRequests: evidence.permissionRequests,
+      cumulativeCostUsd: evidence.cumulativeCostUsd,
+      usageComplete: out.usageComplete,
+      legacySessionIgnored: input.legacySession,
+      recoveredMissingSession: input.recoveredSessionId !== null,
+      leftoverProcessGroups: input.reaped,
+    },
+  };
+  return out;
+}

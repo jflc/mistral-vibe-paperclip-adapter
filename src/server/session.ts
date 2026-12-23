@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
+import { sessionCodec as acpSessionCodec } from "@paperclipai/adapter-utils/acpx-engine/session-codec";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -32,16 +33,26 @@ export function canResumeSession(session: VibeSessionParams | null, cwd: string,
   return session !== null && session.cwd === path.resolve(cwd) && session.vibeHome === path.resolve(vibeHome);
 }
 
+/** Session params written by the experimental ACP engine (src/server/acp). */
+export function parseAcpSessionParams(raw: unknown): Record<string, unknown> | null {
+  return acpSessionCodec.deserialize(raw);
+}
+
+/**
+ * Stored params are CLI-shaped (`version: 1`) or ACP-shaped. The two never
+ * mix: each engine ignores the other's, so switching engines starts a fresh
+ * session instead of resuming an id the other engine cannot vouch for.
+ */
 export const sessionCodec = {
   deserialize(raw) {
     const session = parseSessionParams(raw);
-    return session ? { ...session } : null;
+    return session ? { ...session } : parseAcpSessionParams(raw);
   },
   serialize(params) {
     const session = parseSessionParams(params);
-    return session ? { ...session } : null;
+    return session ? { ...session } : parseAcpSessionParams(params);
   },
   getDisplayId(params) {
-    return parseSessionParams(params)?.sessionId ?? null;
+    return parseSessionParams(params)?.sessionId ?? acpSessionCodec.getDisplayId?.(parseAcpSessionParams(params)) ?? null;
   },
 } satisfies AdapterSessionCodec;
