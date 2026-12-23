@@ -202,16 +202,13 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
     const storedParams = parseAcpSessionParams(ctx.runtime.sessionParams);
     let { result, evidence } = await attempt(storedParams);
     // The engine does not recover from a missing session. Vibe's own "not
-    // found" for exactly this id, before any prompt left, is the only reason
-    // to start a fresh session: the full prompt and handoff are rebuilt.
+    // found" for exactly the id it was asked to resume (the guard matches it),
+    // before any prompt left, is the only reason to start a fresh session: the
+    // full prompt and handoff are rebuilt. The engine can resume from its own
+    // saved record even when Paperclip stored no params, so this does not
+    // depend on them.
     let recoveredSessionId: string | null = null;
-    if (
-      storedParams &&
-      evidence.missingSessionId !== null &&
-      evidence.missingSessionId === storedParams.acpSessionId &&
-      !evidence.promptForwarded &&
-      !deadline.signal.aborted
-    ) {
+    if (evidence.missingSessionId !== null && !evidence.promptForwarded && !deadline.signal.aborted) {
       recoveredSessionId = evidence.missingSessionId;
       await ctx.onLog("stderr", "[paperclip-vibe] The stored Vibe session no longer exists; starting a fresh session\n");
       ({ result, evidence } = await attempt(null));
