@@ -31,9 +31,7 @@ function resetTime(value: unknown): string | null {
  * so quota with a reset time, rate limits and configuration or credential
  * errors are told apart here, from the wire.
  */
-function classifyPromptError(evidence: AcpEvidence): Partial<AdapterExecutionResult> | null {
-  const error = evidence.promptError;
-  if (!error) return null;
+function classifyPromptError(error: NonNullable<AcpEvidence["promptError"]>): Partial<AdapterExecutionResult> | null {
   if (error.code === -31001) {
     if (error.data?.reason === "usage_limit") {
       return { errorCode: "vibe_usage_limit", errorFamily: "provider_quota", retryNotBefore: resetTime(error.data.resetAt) };
@@ -62,7 +60,7 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   } else if (evidence.setupFailure) {
     Object.assign(out, { exitCode: 1, errorCode: "vibe_acp_setup_refused", errorMessage: evidence.setupFailure, errorFamily: "configuration" });
   } else if (evidence.promptError) {
-    const classified = classifyPromptError(evidence);
+    const classified = classifyPromptError(evidence.promptError);
     Object.assign(out, { exitCode: 1 }, classified);
     if (!out.errorMessage) out.errorMessage = evidence.promptError.message;
   } else if (evidence.stopReason === "max_turn_requests") {

@@ -1,11 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { asString, resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
-import { type VibeAdapterConfig, type VibeHomeScope } from "../config.js";
+import { SAFE_PATH_SEGMENT, type VibeAdapterConfig, type VibeHomeScope } from "../config.js";
 import { APPROVAL_MODES, type ApprovalMode } from "./guard.js";
 
-export const ACP_COMMAND_PATTERN = /^[A-Za-z0-9_./+-]+$/;
-const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ACP_COMMAND_PATTERN = /^[A-Za-z0-9_./+-]+$/;
 
 /** Vibe ACP versions the prototype was verified against: 3.2.8 and later 3.2 patches. */
 export function isSupportedVibeAcpVersion(version: string): boolean {
@@ -47,7 +46,7 @@ export function checkAcpSupport(config: VibeAdapterConfig, raw: Record<string, u
 export function readAcpSettings(config: VibeAdapterConfig, raw: Record<string, unknown>, scope: VibeHomeScope): AcpSettings {
   const support = checkAcpSupport(config, raw);
   for (const [label, id] of [["companyId", scope.companyId], ["agentId", scope.agentId]] as const) {
-    if (!SAFE_ID.test(id)) throw new Error(`Cannot resolve the ACP state directory: ${label} is not a safe directory name`);
+    if (!SAFE_PATH_SEGMENT.test(id)) throw new Error(`Cannot resolve the ACP state directory: ${label} is not a safe directory name`);
   }
   return { ...support, stateDir: path.join(resolvePaperclipInstanceRootForAdapter(), "vibe-acp-state", scope.companyId, scope.agentId) };
 }

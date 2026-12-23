@@ -93,6 +93,14 @@ function finiteNumber(value: unknown): number | null {
 }
 
 /** Splits a byte stream into lines; a character cut by a chunk boundary is decoded whole. */
+function parseMessage(line: string): Json | null {
+  try {
+    return record(JSON.parse(line));
+  } catch {
+    return null;
+  }
+}
+
 export class LineSplitter {
   private rest = "";
   private readonly decoder = new StringDecoder("utf8");
@@ -144,22 +152,18 @@ export class AcpWireGuard {
 
   /** Bytes the engine wrote to the agent's stdin. */
   fromClient(line: string): void {
-    let message: Json | null;
-    try {
-      message = record(JSON.parse(line));
-    } catch {
-      message = null;
-    }
+    const message = parseMessage(line);
     if (!message) return this.forwardToAgent(line);
     const method = typeof message.method === "string" ? message.method : null;
     const id = message.id;
-    if (method && id !== undefined) this.clientRequests.set(JSON.stringify(id), { method, params: record(message.params) ?? {} });
+    const params = record(message.params);
+    if (method && id !== undefined) this.clientRequests.set(JSON.stringify(id), { method, params: params ?? {} });
     if (method === "session/prompt") return this.clientPrompt(message, id);
     if (method === "session/new" && this.resumeFailedUnverified) {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: "[paperclip-guard] refusing a fresh session: the resume failed without proof that the session is gone" });
     }
     // The engine has no business changing what the guard verified.
-    if (method === "session/set_mode" || (method === "session/set_config_option" && ["mode", "max_turns"].includes(String(record(message.params)?.configId)))) {
+    if (method === "session/set_mode" || (method === "session/set_config_option" && ["mode", "max_turns"].includes(String(params?.configId)))) {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: `[paperclip-guard] ${method} is managed by the adapter` });
     }
     this.forwardToAgent(line);
@@ -167,12 +171,7 @@ export class AcpWireGuard {
 
   /** Bytes the agent wrote to its stdout. */
   fromAgent(line: string): void {
-    let message: Json | null;
-    try {
-      message = record(JSON.parse(line));
-    } catch {
-      message = null;
-    }
+    const message = parseMessage(line);
     if (!message) return this.toClient(line);
     const id = message.id;
     const isResponse = id !== undefined && message.method === undefined;

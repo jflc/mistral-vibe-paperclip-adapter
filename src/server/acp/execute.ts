@@ -67,7 +67,7 @@ async function scrubRunStderr(stateDir: string, runId: string, redact: (text: st
   }
 }
 
-function engineConfig(ctx: AdapterExecutionContext, config: VibeAdapterConfig, settings: AcpSettings): Record<string, unknown> {
+function engineConfig(config: VibeAdapterConfig, settings: AcpSettings): Record<string, unknown> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(config.env)) {
     if (isForbiddenConfigEnvKey(key)) throw new Error(`Environment variable ${key} is managed by Paperclip`);
@@ -94,13 +94,13 @@ function engineConfig(ctx: AdapterExecutionContext, config: VibeAdapterConfig, s
   };
 }
 
-function setupError(error: unknown, code = "vibe_adapter_setup_error"): AdapterExecutionResult {
+function setupError(error: unknown): AdapterExecutionResult {
   return {
     exitCode: null,
     signal: null,
     timedOut: false,
     errorMessage: error instanceof Error ? error.message : String(error),
-    errorCode: error instanceof UnsupportedExecutionTargetError ? "unsupported_execution_target" : code,
+    errorCode: error instanceof UnsupportedExecutionTargetError ? "unsupported_execution_target" : "vibe_adapter_setup_error",
     errorFamily: "configuration",
     clearSession: false,
   };
@@ -162,14 +162,15 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
     await syncSkillsForRun(ctx.config, ctx.onLog, scope);
     if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
 
+    const mcpServers = ctx.runtimeMcp?.getServers() ?? [];
     const launch = buildVibeLaunchEnv({
       enabledTools: config.enabledTools,
       disabledTools: config.disabledTools,
-      mcpServers: ctx.runtimeMcp?.getServers() ?? [],
+      mcpServers,
     });
     const redact = redactor([...launch.secrets, ...secretValues(ctx, config)]);
     const createAcpRuntime = await loadCreateAcpRuntime();
-    const hasMcp = (ctx.runtimeMcp?.getServers().length ?? 0) > 0;
+    const hasMcp = mcpServers.length > 0;
     const { runtimeMcp: _runtimeMcp, ...base } = ctx;
 
     const agentGroups = new Set<number>();
@@ -209,7 +210,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
       });
       const engineCtx: AdapterExecutionContext = {
         ...base,
-        config: engineConfig(ctx, config, settings),
+        config: engineConfig(config, settings),
         runtime: { ...ctx.runtime, sessionParams: stored, sessionId: null },
         signal: deadline.signal,
         onLog: (stream, chunk) => ctx.onLog(stream, redact(chunk)),

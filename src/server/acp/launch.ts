@@ -6,7 +6,7 @@ import { assertNoHostAcpxAuthEnvironment, stockAcpRuntimeOptions } from "@paperc
 import { interpose, type AcpEvidence, type GuardPolicy } from "./guard.js";
 
 type EngineOptions = NonNullable<Parameters<typeof createAcpxEngineExecutor>[0]>;
-export type CreateRuntime = NonNullable<EngineOptions["createRuntime"]>;
+type CreateRuntime = NonNullable<EngineOptions["createRuntime"]>;
 type RuntimeOptions = Parameters<CreateRuntime>[0];
 type CreateAcpRuntime = (options: never) => ReturnType<CreateRuntime>;
 

@@ -1,31 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises";
-
-const POLL_MS = 25;
-const KILL_CONFIRM_MS = 2_000;
-
-/** Whether the process group still has a member. EPERM counts as alive. */
-function groupAlive(groupId: number): boolean {
-  try {
-    process.kill(-groupId, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-function signalGroup(groupId: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-groupId, signal);
-  } catch {
-    // Emptied since it was checked.
-  }
-}
+import { GROUP_POLL_MS, KILL_CONFIRM_MS, groupAlive, signalGroup } from "../cancellation.js";
 
 async function waitEmpty(groupId: number, ms: number): Promise<boolean> {
   const until = Date.now() + ms;
   while (groupAlive(groupId)) {
     if (Date.now() >= until) return false;
-    await delay(POLL_MS);
+    await delay(GROUP_POLL_MS);
   }
   return true;
 }
