@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { AcpWireGuard, createEvidence, type GuardPolicy } from "../src/server/acp/guard.js";
+
+type Json = Record<string, any>;
+
+const policy: GuardPolicy = {
+  approvalMode: "ask",
+  model: "",
+  thinking: "",
+  maxTurns: 5,
+  requiresMcp: false,
+  isSupportedVersion: (version) => version.startsWith("3.2."),
+  requestTimeoutMs: 100,
+};
+
+/** The guard between a scripted engine and a scripted agent. */
+function wire(overrides: Partial<GuardPolicy> = {}) {
+  const toAgent: Json[] = [];
+  const toClient: Json[] = [];
+  const evidence = createEvidence();
+  const guard = new AcpWireGuard({ write: (line: string) => toAgent.push(JSON.parse(line)) } as never, (line) => toClient.push(line.startsWith("{") ? JSON.parse(line) : { raw: line }), { ...policy, ...overrides }, evidence);
+  const engine = (message: Json) => guard.fromClient(JSON.stringify({ jsonrpc: "2.0", ...message }));
+  const agent = (message: Json) => guard.fromAgent(JSON.stringify({ jsonrpc: "2.0", ...message }));
+  /** Answers the guard's own requests the way Vibe does, applying each value. */
+  const agentApplies = (state: Record<string, string>) => {
+    const settle = () => {
+      for (const request of toAgent.splice(0)) {
+        if (request.method !== "session/set_config_option") continue;
+        state[request.params.configId] = request.params.value;
+        agent({ id: request.id, result: { configOptions: Object.entries(state).map(([id, currentValue]) => ({ id, currentValue })) } });
+      }
+    };
+    return settle;
+  };
+  return { guard, evidence, toAgent, toClient, engine, agent, agentApplies };
+}
+
+const nextTick = () => new Promise((resolve) => setImmediate(resolve));
+
+async function establish(w: ReturnType<typeof wire>, method = "session/new", sessionId = "S1") {
+  w.engine({ id: 1, method: "initialize", params: {} });
+  w.agent({ id: 1, result: { agentInfo: { version: "3.2.8" }, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } });
+  w.engine({ id: 2, method, params: method === "session/new" ? { cwd: "/w" } : { sessionId, cwd: "/w" } });
+  w.agent({ id: 2, result: method === "session/new" ? { sessionId } : {} });
+  await nextTick();
+}
+
+test("a prompt is blocked until the session's policy was applied and read back", async () => {
+  const w = wire();
+  w.engine({ id: 9, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  assert.equal(w.toAgent.length, 0, "an unknown session gets nothing");
+  assert.match(w.toClient[0]?.error.message, /not verified/);
+  assert.equal(w.evidence.promptBlocked, 1);
+  assert.equal(w.evidence.promptForwarded, false);
+});
+
+test("the session response is held until mode and max_turns are set and the mode reads back", async () => {
+  const w = wire();
+  const settle = w.agentApplies({ mode: "accept-edits" });
+  await establish(w);
+  assert.equal(w.toClient.filter((message) => message.id === 2).length, 0, "held while the policy is being applied");
+  settle();
+  await nextTick();
+  settle();
+  await nextTick();
+  assert.deepEqual(w.toClient.filter((message) => message.id === 2).map((message) => message.result.sessionId), ["S1"]);
+  assert.deepEqual(w.evidence.applied, { mode: "ask", model: null, thinking: null, maxTurns: 5 });
+  w.engine({ id: 3, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  assert.equal(w.toAgent.at(-1)?.method, "session/prompt");
+  assert.equal(w.evidence.promptForwarded, true);
+});
+
+test("a mode Vibe reports differently refuses the session and no prompt follows", async () => {
+  const w = wire();
+  await establish(w);
+  const [request] = w.toAgent.splice(0).filter((message) => message.method === "session/set_config_option");
+  w.agent({ id: request?.id, result: { configOptions: [{ id: "mode", currentValue: "auto-approve" }] } });
+  await nextTick();
+  const refusal = w.toClient.find((message) => message.id === 2);
+  assert.match(refusal?.error.message, /mode=auto-approve instead of ask/);
+  assert.equal(w.evidence.verifiedSessionId, null);
+  w.engine({ id: 3, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  assert.equal(w.evidence.promptForwarded, false);
+});
+
+test("a rejected, missing or timed-out set_config_option refuses the session", async () => {
+  const rejected = wire();
+  await establish(rejected);
+  const [request] = rejected.toAgent.splice(0).filter((message) => message.method === "session/set_config_option");
+  rejected.agent({ id: request?.id, error: { code: -32602, message: "Unsupported" } });
+  await nextTick();
+  assert.match(rejected.toClient.find((message) => message.id === 2)?.error.message, /rejected mode=ask/);
+
+  const silent = wire();
+  await establish(silent);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.match(silent.toClient.find((message) => message.id === 2)?.error.message, /timed out/);
+});
+
+test("model and thinking are applied and read back when configured", async () => {
+  const w = wire({ model: "small", thinking: "low" });
+  const state: Record<string, string> = { mode: "accept-edits", model: "large", thinking: "high" };
+  const settle = w.agentApplies(state);
+  await establish(w);
+  for (let i = 0; i < 4; i += 1) {
+    settle();
+    await nextTick();
+  }
+  assert.deepEqual(state, { mode: "ask", model: "small", thinking: "low", max_turns: "5" });
+  assert.deepEqual(w.evidence.applied, { mode: "ask", model: "small", thinking: "low", maxTurns: 5 });
+});
+
+test("the engine cannot change the mode or the limit after setup", () => {
+  const w = wire();
+  w.engine({ id: 5, method: "session/set_mode", params: { sessionId: "S1", modeId: "auto-approve" } });
+  w.engine({ id: 6, method: "session/set_config_option", params: { sessionId: "S1", configId: "mode", value: "auto-approve" } });
+  w.engine({ id: 7, method: "session/set_config_option", params: { sessionId: "S1", configId: "max_turns", value: "999" } });
+  assert.equal(w.toAgent.length, 0);
+  assert.equal(w.toClient.filter((message) => /managed by the adapter/.test(message.error?.message)).length, 3);
+});
+
+test("only Vibe's own 'not found' for the requested id is evidence that a session is gone", async () => {
+  const gone = wire();
+  gone.engine({ id: 2, method: "session/resume", params: { sessionId: "S1" } });
+  gone.agent({ id: 2, error: { code: -32602, message: "Session not found: S1", data: { session_id: "S1" } } });
+  assert.equal(gone.evidence.missingSessionId, "S1");
+  gone.engine({ id: 3, method: "session/new", params: { cwd: "/w" } });
+  assert.equal(gone.toAgent.at(-1)?.method, "session/new", "a fresh session may follow proof");
+
+  for (const error of [
+    { code: -32602, message: "Session not found" },
+    { code: -32602, message: "Session not found: S2", data: { session_id: "S2" } },
+    { code: -32603, message: "Session not found: S1", data: { session_id: "S1" } },
+    { code: -32000, message: "boom" },
+  ]) {
+    const w = wire();
+    w.engine({ id: 2, method: "session/resume", params: { sessionId: "S1" } });
+    w.agent({ id: 2, error });
+    assert.equal(w.evidence.missingSessionId, null, JSON.stringify(error));
+    w.engine({ id: 3, method: "session/new", params: { cwd: "/w" } });
+    assert.equal(w.toAgent.filter((message) => message.method === "session/new").length, 0, "no fresh session without proof");
+    assert.match(w.toClient.at(-1)?.error.message, /without proof/);
+  }
+});
+
+test("a session open elsewhere is recorded and not replaced", () => {
+  const w = wire();
+  w.engine({ id: 2, method: "session/load", params: { sessionId: "S1" } });
+  w.agent({ id: 2, error: { code: -31011, message: "open elsewhere" } });
+  assert.equal(w.evidence.sessionBusy, true);
+  w.engine({ id: 3, method: "session/new", params: {} });
+  assert.equal(w.toAgent.filter((message) => message.method === "session/new").length, 0);
+});
+
+test("a resumed session is verified under the requested id", async () => {
+  const w = wire();
+  const settle = w.agentApplies({ mode: "accept-edits" });
+  await establish(w, "session/resume", "S7");
+  for (let i = 0; i < 3; i += 1) {
+    settle();
+    await nextTick();
+  }
+  assert.equal(w.evidence.verifiedSessionId, "S7");
+  w.engine({ id: 3, method: "session/prompt", params: { sessionId: "S7", prompt: [] } });
+  w.engine({ id: 4, method: "session/prompt", params: { sessionId: "OTHER", prompt: [] } });
+  assert.equal(w.toAgent.filter((message) => message.method === "session/prompt").length, 1);
+});
+
+test("version and capabilities are checked at initialize", () => {
+  const cases: Array<[Json, RegExp]> = [
+    [{ agentInfo: { version: "3.1.0" }, agentCapabilities: {} }, /3\.1\.0 is not a supported/],
+    [{ agentInfo: {}, agentCapabilities: {} }, /unknown is not a supported/],
+    [{ agentInfo: { version: "3.2.8" }, agentCapabilities: { sessionCapabilities: { resume: {} } } }, /session loading/],
+    [{ agentInfo: { version: "3.2.8" }, agentCapabilities: { loadSession: true } }, /session resume/],
+  ];
+  for (const [result, message] of cases) {
+    const w = wire();
+    w.engine({ id: 1, method: "initialize", params: {} });
+    w.agent({ id: 1, result });
+    assert.match(w.toClient[0]?.error.message, message);
+    assert.match(String(w.evidence.setupFailure), message);
+  }
+  const mcp = wire({ requiresMcp: true });
+  mcp.engine({ id: 1, method: "initialize", params: {} });
+  mcp.agent({ id: 1, result: { agentInfo: { version: "3.2.8" }, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } });
+  assert.match(mcp.toClient[0]?.error.message, /HTTP MCP/);
+});
+
+test("structured prompt errors, usage and cost are kept from the wire", async () => {
+  const w = wire();
+  const settle = w.agentApplies({ mode: "accept-edits" });
+  await establish(w);
+  for (let i = 0; i < 3; i += 1) {
+    settle();
+    await nextTick();
+  }
+  w.engine({ id: 3, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  w.agent({ method: "session/update", params: { sessionId: "S1", update: { sessionUpdate: "usage_update", cost: { amount: 0.5, currency: "USD" } } } });
+  w.agent({ id: 3, error: { code: -31001, message: "out of allowance", data: { reason: "usage_limit", resetAt: "2027-01-01T00:00:00+00:00" } } });
+  assert.deepEqual(w.evidence.promptError, { code: -31001, message: "out of allowance", data: { reason: "usage_limit", resetAt: "2027-01-01T00:00:00+00:00" } });
+  assert.equal(w.evidence.cumulativeCostUsd, 0.5);
+  assert.equal(w.toClient.at(-1)?.id, 3, "the engine still receives the error");
+
+  w.engine({ id: 4, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  w.agent({ id: 4, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } } });
+  assert.deepEqual([w.evidence.stopReason, w.evidence.promptUsage], ["end_turn", { inputTokens: 10, outputTokens: 2, totalTokens: 12 }]);
+});
+
+test("permission requests are counted and forwarded untouched, and non-JSON lines pass through", () => {
+  const w = wire();
+  w.agent({ id: 1000, method: "session/request_permission", params: {} });
+  assert.equal(w.evidence.permissionRequests, 1);
+  assert.equal(w.toClient[0]?.method, "session/request_permission");
+  w.guard.fromAgent("not json");
+  assert.deepEqual(w.toClient[1], { raw: "not json" });
+});

@@ -105,6 +105,25 @@ class LineSplitter {
   }
 }
 
+export function acpAgentVersion(result: Record<string, unknown> | null): string | null {
+  const version = record(result?.agentInfo)?.version;
+  return typeof version === "string" ? version : null;
+}
+
+/** What the prototype requires of `initialize`: a verified version and the capabilities it uses. Null when satisfied. */
+export function checkInitializeResult(
+  result: Record<string, unknown> | null,
+  policy: Pick<GuardPolicy, "isSupportedVersion" | "requiresMcp">,
+): string | null {
+  const version = acpAgentVersion(result);
+  if (!version || !policy.isSupportedVersion(version)) return `Vibe ACP version ${version ?? "unknown"} is not a supported version`;
+  const capabilities = record(result?.agentCapabilities);
+  if (capabilities?.loadSession !== true) return "Vibe does not advertise session loading";
+  if (!record(record(capabilities.sessionCapabilities)?.resume)) return "Vibe does not advertise session resume";
+  if (policy.requiresMcp && record(capabilities.mcpCapabilities)?.http !== true) return "Vibe does not advertise HTTP MCP servers";
+  return null;
+}
+
 export class AcpWireGuard {
   private readonly clientRequests = new Map<string, Pending>();
   private readonly guardRequests = new Map<string, (message: Json) => void>();
@@ -235,17 +254,8 @@ export class AcpWireGuard {
   }
 
   private checkInitialize(result: Json | null): string | null {
-    const info = record(result?.agentInfo);
-    const version = typeof info?.version === "string" ? info.version : null;
-    this.evidence.agentVersion = version;
-    if (!version || !this.policy.isSupportedVersion(version)) {
-      return `Vibe ACP version ${version ?? "unknown"} is not a supported version`;
-    }
-    const capabilities = record(result?.agentCapabilities);
-    if (capabilities?.loadSession !== true) return "Vibe does not advertise session loading";
-    if (!record(record(capabilities.sessionCapabilities)?.resume)) return "Vibe does not advertise session resume";
-    if (this.policy.requiresMcp && record(capabilities.mcpCapabilities)?.http !== true) return "Vibe does not advertise HTTP MCP servers";
-    return null;
+    this.evidence.agentVersion = acpAgentVersion(result);
+    return checkInitializeResult(result, this.policy);
   }
 
   private observeSessionError(pending: Pending, error: Json): void {
