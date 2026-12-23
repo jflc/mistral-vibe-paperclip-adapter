@@ -11,6 +11,10 @@ export type AcpProbe = { ok: true; result: Record<string, unknown> } | { ok: fal
  */
 export async function probeAcpInitialize(command: string, cwd: string, env: Record<string, string>, timeoutMs = 15_000): Promise<AcpProbe> {
   const child = spawn(command, [], { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
+  // An agent that exits at once closes its stdin under the write below; without
+  // a listener that EPIPE would be an uncaught exception in the host process.
+  // The failure is reported through the exit and error events instead.
+  child.stdin.on("error", () => {});
   const outcome = await new Promise<AcpProbe>((resolve) => {
     let buffer = "";
     let stderr = "";
@@ -21,6 +25,8 @@ export async function probeAcpInitialize(command: string, cwd: string, env: Reco
     const timer = setTimeout(() => finish({ ok: false, error: `no initialize response within ${timeoutMs / 1000}s` }), timeoutMs);
     child.once("error", (error) => finish({ ok: false, error: error.message }));
     child.once("exit", (code) => finish({ ok: false, error: `exited with code ${code} before answering initialize${stderr ? `: ${stderr.trim().slice(0, 300)}` : ""}` }));
+    child.stderr.setEncoding("utf8");
+    child.stdout.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderr = (stderr + chunk).slice(-1000);
     });

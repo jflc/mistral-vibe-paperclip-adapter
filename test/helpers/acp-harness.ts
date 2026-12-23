@@ -23,14 +23,22 @@ export interface FakeLogEntry {
   [key: string]: unknown;
 }
 
+// A test may make several harnesses; the value to restore is the one before the first.
+let liveHarnesses = 0;
+let originalPaperclipHome: string | undefined;
+
 /** A temporary Paperclip instance, workspace and Vibe home; the engine's state dir lives under PAPERCLIP_HOME. */
 export async function makeAcpHarness(t: TestContext, overrides: Record<string, unknown> = {}, env: Record<string, string> = {}): Promise<AcpHarness> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vibe-acp-test-"));
-  const previousHome = process.env.PAPERCLIP_HOME;
+  if (liveHarnesses === 0) originalPaperclipHome = process.env.PAPERCLIP_HOME;
+  liveHarnesses += 1;
   process.env.PAPERCLIP_HOME = path.join(root, "paperclip");
   t.after(async () => {
-    if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
-    else process.env.PAPERCLIP_HOME = previousHome;
+    liveHarnesses -= 1;
+    if (liveHarnesses === 0) {
+      if (originalPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = originalPaperclipHome;
+    }
     await fs.rm(root, { recursive: true, force: true });
   });
   const cwd = path.join(root, "workspace");

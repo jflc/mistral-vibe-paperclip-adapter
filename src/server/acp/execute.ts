@@ -10,7 +10,7 @@ import { UnsupportedExecutionTargetError, unsupportedExecutionTargetMessage } fr
 import { createEvidence, type AcpEvidence } from "./guard.js";
 import { guardedRuntimeFactory, loadCreateAcpRuntime } from "./launch.js";
 import { buildVibeLaunchEnv } from "./launch-env.js";
-import { isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
+import { ensurePrivateStateDir, isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
 import { mapAcpResult } from "./result.js";
 import { reapProcessGroups, type ReapReport } from "./reap.js";
 
@@ -120,6 +120,15 @@ function stoppedBeforeStart(timedOut: boolean, timeoutSec: number): AdapterExecu
   };
 }
 
+/** One engine run plus the facts that must be read the moment it returns. */
+interface Attempt {
+  result: AdapterExecutionResult;
+  evidence: AcpEvidence;
+  /** Read before the cleanup that follows, which can outlast the deadline or see a late cancel. */
+  deadlineTimedOut: boolean;
+  hostCancelled: boolean;
+}
+
 export async function executeAcp(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   try {
     return await executeAcpInternal(ctx);
@@ -137,12 +146,11 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
   const config = readConfig(ctx.config, scope);
   const settings = readAcpSettings(config, ctx.config, scope);
   const deadline = startDeadline(ctx.signal, config.timeoutSec);
-  const evidence: AcpEvidence = createEvidence();
   try {
     const stopped = () => deadline.signal.aborted;
     if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
     await ensureAbsoluteDirectory(config.cwd);
-    await fs.mkdir(settings.stateDir, { recursive: true, mode: 0o700 });
+    await ensurePrivateStateDir(settings.stateDir);
     // Before any Vibe process, so none runs in a home that is not yet private.
     if (await ensureDedicatedVibeHome(config)) {
       await ctx.onLog("stderr", `[paperclip-vibe] Using dedicated Vibe home ${config.vibeHome}\n`);
@@ -165,7 +173,19 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
     const { runtimeMcp: _runtimeMcp, ...base } = ctx;
 
     const agentGroups = new Set<number>();
-    const attempt = async (stored: Record<string, unknown> | null) => {
+    const leftovers: ReapReport = { found: 0, forced: 0, survivors: 0 };
+    // Whatever the agent's tools left behind goes with its attempt. Reaping
+    // right after it, not at the end of the run, keeps the group id with the
+    // agent that owned it: once a group is empty its id can be handed to an
+    // unrelated process.
+    const reapAgents = async () => {
+      const report = await reapProcessGroups(agentGroups, Math.max(1, config.graceSec) * 1000);
+      agentGroups.clear();
+      leftovers.found += report.found;
+      leftovers.forced += report.forced;
+      leftovers.survivors += report.survivors;
+    };
+    const attempt = async (stored: Record<string, unknown> | null): Promise<Attempt> => {
       const evidence = createEvidence();
       const executor = createAcpxEngineExecutor({
         createRuntime: guardedRuntimeFactory(createAcpRuntime, {
@@ -194,42 +214,50 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
         signal: deadline.signal,
         onLog: (stream, chunk) => ctx.onLog(stream, redact(chunk)),
       };
-      return { result: await executor(engineCtx), evidence };
+      try {
+        const result = await executor(engineCtx);
+        return { result, evidence, deadlineTimedOut: deadline.timedOut, hostCancelled: ctx.signal?.aborted === true };
+      } finally {
+        await reapAgents();
+      }
     };
 
     // Only an ACP-shaped stored session can resume; a CLI session id is not
     // handed over, so switching engines starts fresh with the full prompt.
     const storedParams = parseAcpSessionParams(ctx.runtime.sessionParams);
-    let { result, evidence } = await attempt(storedParams);
-    // The engine does not recover from a missing session. Vibe's own "not
-    // found" for exactly the id it was asked to resume (the guard matches it),
-    // before any prompt left, is the only reason to start a fresh session: the
-    // full prompt and handoff are rebuilt. The engine can resume from its own
-    // saved record even when Paperclip stored no params, so this does not
-    // depend on them.
+    let outcome: Attempt;
     let recoveredSessionId: string | null = null;
-    if (evidence.missingSessionId !== null && !evidence.promptForwarded && !deadline.signal.aborted) {
-      recoveredSessionId = evidence.missingSessionId;
-      await ctx.onLog("stderr", "[paperclip-vibe] The stored Vibe session no longer exists; starting a fresh session\n");
-      ({ result, evidence } = await attempt(null));
+    try {
+      outcome = await attempt(storedParams);
+      // The engine does not recover from a missing session. Vibe's own "not
+      // found" for exactly the id it was asked to resume (the guard matches it),
+      // before any prompt left, is the only reason to start a fresh session: the
+      // full prompt and handoff are rebuilt. The engine can resume from its own
+      // saved record even when Paperclip stored no params, so this does not
+      // depend on them.
+      if (outcome.evidence.missingSessionId !== null && !outcome.evidence.promptForwarded && !deadline.signal.aborted) {
+        recoveredSessionId = outcome.evidence.missingSessionId;
+        await ctx.onLog("stderr", "[paperclip-vibe] The stored Vibe session no longer exists; starting a fresh session\n");
+        outcome = await attempt(null);
+      }
+    } finally {
+      // Also when the engine threw: its stderr log can hold run credentials.
+      await scrubRunStderr(settings.stateDir, ctx.runId, redact);
     }
-    await scrubRunStderr(settings.stateDir, ctx.runId, redact);
-    // Whatever the agent's tools left behind goes with the run.
-    const reaped = await reapProcessGroups(agentGroups, Math.max(1, config.graceSec) * 1000);
-    if (reaped.found > 0) {
-      await ctx.onLog("stderr", `[paperclip-vibe] Stopped ${reaped.found} leftover process group(s) after the run${reaped.survivors > 0 ? `; ${reaped.survivors} could not be stopped` : ""}\n`).catch(() => {});
+    if (leftovers.found > 0) {
+      await ctx.onLog("stderr", `[paperclip-vibe] Stopped ${leftovers.found} leftover process group(s) after the run${leftovers.survivors > 0 ? `; ${leftovers.survivors} could not be stopped` : ""}\n`).catch(() => {});
     }
-    return mapAcpResult(result, {
-      evidence,
+    return mapAcpResult(outcome.result, {
+      evidence: outcome.evidence,
       config,
       settings,
       previousSession: storedParams,
-      deadlineTimedOut: deadline.timedOut,
-      hostCancelled: ctx.signal?.aborted === true,
+      deadlineTimedOut: outcome.deadlineTimedOut,
+      hostCancelled: outcome.hostCancelled,
       redact,
       legacySession: !storedParams && Boolean(ctx.runtime.sessionParams),
       recoveredSessionId,
-      reaped,
+      reaped: leftovers,
     });
   } finally {
     deadline.dispose();

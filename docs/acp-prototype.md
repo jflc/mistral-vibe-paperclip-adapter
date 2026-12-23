@@ -16,7 +16,7 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 | Result mapper | `src/server/acp/result.ts` | Maps ACP outcomes to Paperclip errors, session state and usage completeness |
 | Reaper | `src/server/acp/reap.ts` | SIGTERM, then SIGKILL, of the agent's process group (the engine does not reap tool grandchildren) |
 | Probe | `src/server/acp/probe.ts` | `initialize` only: no session, no model call |
-| UI parser | `src/acp-ui-parser.ts` | Browser-safe copy of the engine's transcript parser (see "Upstream needs") |
+| UI parser | `src/ui-parser.ts` | Browser-safe copy (inlined: the file is served on its own) of the engine's transcript parser (see "Upstream needs") |
 | Dispatch | `src/server/dispatch.ts` | `execute` picks the engine from config |
 
 ## Acceptance criteria and proof
@@ -26,7 +26,7 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 ### 1. Shared engine and compatibility
 
 - Engine used as shipped: `test/acp-contract.test.ts` pins the SDK and `acpx` versions, checks the engine entry points and the order in which the engine applies its launch env versus the adapter's `spawnAgent`.
-- Browser parser contract: `src/acp-ui-parser.ts` has no runtime imports (tested on source), and is tested line-for-line against the engine's parser. `dist/ui-parser.js` has no bare runtime imports.
+- Browser parser contract: `src/ui-parser.ts` has no runtime imports of any kind (tested on source; the engine's parser is inlined because the browser loads this file alone), and is tested line-for-line against the engine's parser. `dist/ui-parser.js` has no bare runtime imports.
 - SDK/Vibe versions: `isSupportedVibeAcpVersion` accepts 3.2.x with patch >= 8; the guard refuses anything else at `initialize`, as well as missing `loadSession`/`resume`/MCP capabilities (fake tests, probe in `testEnvironment`).
 - Net maintenance cost and upstream needs: see below.
 
@@ -64,8 +64,8 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 
 ### 5. Evidence
 
-- `npm run check` (typecheck, 269 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
-- Fake tests: `test/acp-guard.test.ts` (12), `test/acp-execute.test.ts` (22), `test/acp-contract.test.ts`.
+- `npm run check` (typecheck, 278 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
+- Fake tests: `test/acp-guard.test.ts` (14), `test/acp-execute.test.ts` (22), `test/acp-contract.test.ts`.
 - Real run: `test/real/acp-real-vibe.ts`, all scenarios pass (basic, policy, limits, tools, mcp, recovery, overlap, cancel, timeout, errors, home). Reproduce (needs `vibe-acp` 3.2.8 on `PATH`; the scrubbed environment is deliberate because the engine and Vibe read credentials from it):
 
   ```bash
@@ -137,7 +137,7 @@ Counted from source lines:
 4. `error.data` passthrough, so structured error codes need no wire interception.
 5. A missing-session classification API, and a retry-on-missing-session option.
 6. Descendant process cleanup after deadline or cancel.
-7. A published browser-safe export of the ACP transcript parser, replacing `src/acp-ui-parser.ts`.
+7. A published browser-safe export of the ACP transcript parser, replacing the copy inlined in `src/ui-parser.ts`.
 8. A Mistral entry for billing identity.
 
 ## What I could not check

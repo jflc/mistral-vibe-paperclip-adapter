@@ -8,8 +8,7 @@ import { parseAcpxStdoutLine as engineParser } from "@paperclipai/adapter-utils/
 import { createServerAdapter } from "../src/server/index.js";
 import { loadCreateAcpRuntime } from "../src/server/acp/launch.js";
 import { isSupportedVibeAcpVersion } from "../src/server/acp/settings.js";
-import { parseAcpxStdoutLine } from "../src/acp-ui-parser.js";
-import { createStdoutParser } from "../src/ui-parser.js";
+import { createStdoutParser, parseAcpxStdoutLine } from "../src/ui-parser.js";
 import { testEnvironment } from "../src/server/test.js";
 import { execute } from "../src/server/dispatch.js";
 import { makeAcpHarness, fakeLog, prompts, runAcp, spawns, FAKE_ACP } from "./helpers/acp-harness.js";
@@ -68,11 +67,11 @@ test("only Vibe 3.2.8 and later 3.2 patch releases are supported", () => {
 });
 
 test("the browser parser has no runtime imports and renders every ACP event the engine's parser does", async () => {
-  for (const file of ["src/ui-parser.ts", "src/acp-ui-parser.ts"]) {
+  for (const file of ["src/ui-parser.ts"]) {
     const source = await fs.readFile(path.join(ROOT, file), "utf8");
     const imports = [...source.matchAll(/^import\s+(type\s+)?[^;]*from\s+"([^"]+)"/gm)];
     for (const [, typeOnly, specifier] of imports) {
-      assert.ok(typeOnly || specifier?.startsWith("./"), `${file} imports ${specifier} at runtime`);
+      assert.ok(typeOnly, `${file} imports ${specifier} at runtime`);
     }
   }
   const ts = "2026-01-01T00:00:00.000Z";

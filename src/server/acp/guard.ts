@@ -1,5 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { PassThrough, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 
 /**
  * Sits on the stdio pipe between the shared engine (acpx) and `vibe-acp`. It is
@@ -91,11 +92,13 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-class LineSplitter {
+/** Splits a byte stream into lines; a character cut by a chunk boundary is decoded whole. */
+export class LineSplitter {
   private rest = "";
+  private readonly decoder = new StringDecoder("utf8");
   constructor(private readonly onLine: (line: string) => void) {}
   push(chunk: Buffer | string): void {
-    this.rest += chunk.toString();
+    this.rest += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
     let index: number;
     while ((index = this.rest.indexOf("\n")) >= 0) {
       const line = this.rest.slice(0, index);
@@ -385,6 +388,12 @@ export function interpose(child: ChildProcess, policy: GuardPolicy, evidence: Ac
       callback(error);
     },
   });
+  // The engine only sees the replaced streams, so nothing else listens to the
+  // real pipes: a write to an agent that already closed its stdin (EPIPE) would
+  // be an uncaught exception in the host. The engine learns of the agent's end
+  // from its exit and from the guarded stdout ending.
+  agentIn.on("error", () => {});
+  agentOut.on("error", () => clientOut.end());
   agentOut.on("data", (chunk) => fromAgent.push(chunk));
   agentOut.on("end", () => clientOut.end());
   child.once("exit", () => guard.close());

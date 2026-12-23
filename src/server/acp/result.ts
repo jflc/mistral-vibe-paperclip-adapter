@@ -92,8 +92,10 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   }
 
   // Without proof that Vibe lost the session, a failed resume keeps it:
-  // clearing on a transient error would orphan a healthy conversation.
-  if (input.previousSession && !evidence.promptForwarded && evidence.missingSessionId === null && out.errorCode) {
+  // clearing on a transient error would orphan a healthy conversation. A
+  // session Vibe already reported missing (and the run replaced) is the proof,
+  // so a failure of the replacement must not bring it back.
+  if (input.previousSession && input.recoveredSessionId === null && !evidence.promptForwarded && evidence.missingSessionId === null && out.errorCode) {
     out.clearSession = false;
     out.sessionParams = { ...input.previousSession };
   }

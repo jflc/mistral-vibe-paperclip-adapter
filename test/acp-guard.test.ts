@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import test from "node:test";
-import { AcpWireGuard, createEvidence, type GuardPolicy } from "../src/server/acp/guard.js";
+import { AcpWireGuard, createEvidence, interpose, LineSplitter, type GuardPolicy } from "../src/server/acp/guard.js";
 
 type Json = Record<string, any>;
 
@@ -214,4 +215,24 @@ test("permission requests are counted and forwarded untouched, and non-JSON line
   assert.equal(w.toClient[0]?.method, "session/request_permission");
   w.guard.fromAgent("not json");
   assert.deepEqual(w.toClient[1], { raw: "not json" });
+});
+
+test("a character cut by a chunk boundary is decoded whole", () => {
+  const lines: string[] = [];
+  const splitter = new LineSplitter((line) => lines.push(line));
+  const payload = Buffer.from(`${JSON.stringify({ text: "héllo €, 日本語 🚀" })}\n${JSON.stringify({ text: "second" })}\n`);
+  for (const byte of payload) splitter.push(Buffer.from([byte]));
+  assert.deepEqual(lines.map((line) => JSON.parse(line).text), ["héllo €, 日本語 🚀", "second"]);
+});
+
+test("writing to an agent that already closed its stdin is not an uncaught exception", async () => {
+  // The engine only sees the replaced streams, so nothing but the guard listens to the real pipes.
+  for (let i = 0; i < 20; i += 1) {
+    const child = spawn("sh", ["-c", "exit 0"], { stdio: ["pipe", "pipe", "pipe"] });
+    interpose(child, policy, createEvidence());
+    const exited = new Promise((resolve) => child.once("close", resolve));
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
+    await exited;
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
 });
