@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
+import { PassThrough } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import { assertNoHostAcpxAuthEnvironment, stockAcpRuntimeOptions } from "@paperclipai/adapter-utils/acpx-engine/stock-runtime-options";
@@ -37,6 +39,52 @@ export interface GuardedLaunch {
   launchEnv: Record<string, string>;
   /** Called with the pid of every agent process, which leads its own process group. */
   onAgentSpawn: (pid: number) => void;
+  /** Removes this run's credentials from text. The agent's stderr passes through it before anything else sees it. */
+  redact: (text: string) => string;
+}
+
+/** Longest stretch of an unterminated stderr line held back, so a line with no newline cannot grow without bound. */
+const STDERR_PARTIAL_LIMIT = 64 * 1024;
+
+/**
+ * Replaces the child's stderr with a redacted copy. The engine writes what it
+ * reads from stderr to its saved log and to this process's stderr as it
+ * arrives, so a credential must be gone before it gets there. Redaction is
+ * per line: a credential never contains a newline.
+ */
+function redactChildStderr(child: ReturnType<typeof spawn>, redact: (text: string) => string): void {
+  const source = child.stderr;
+  if (!source) return;
+  const clean = new PassThrough();
+  const decoder = new StringDecoder("utf8");
+  let rest = "";
+  const emit = (text: string) => {
+    if (text) clean.write(redact(text));
+  };
+  source.on("data", (chunk: Buffer | string) => {
+    rest += typeof chunk === "string" ? chunk : decoder.write(chunk);
+    const end = rest.lastIndexOf("\n");
+    if (end >= 0) {
+      emit(rest.slice(0, end + 1));
+      rest = rest.slice(end + 1);
+    }
+    if (rest.length > STDERR_PARTIAL_LIMIT) {
+      // Keep the tail whole: a credential cut at the boundary would escape redaction.
+      emit(rest.slice(0, -1024));
+      rest = rest.slice(-1024);
+    }
+  });
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    emit(rest + decoder.end());
+    rest = "";
+    clean.end();
+  };
+  source.once("end", finish);
+  source.once("error", finish);
+  Object.defineProperty(child, "stderr", { value: clean, configurable: true });
 }
 
 /**
@@ -56,6 +104,7 @@ export function guardedRuntimeFactory(createAcpRuntime: CreateAcpRuntime, launch
         detached: process.platform !== "win32",
       });
       if (child.pid !== undefined) launch.onAgentSpawn(child.pid);
+      redactChildStderr(child, launch.redact);
       interpose(child, launch.policy, launch.evidence);
       return child;
     };

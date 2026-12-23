@@ -25,6 +25,12 @@ export interface GuardPolicy {
   /** True when the engine supplies MCP servers, so the agent must support them. */
   requiresMcp: boolean;
   isSupportedVersion: (version: string) => boolean;
+  /**
+   * Answer `session/resume` and `session/load` here as "not found" without
+   * asking Vibe, so the engine starts a fresh session. For a run that must not
+   * reopen a session the engine still has on record (an engine switch).
+   */
+  refuseResume?: boolean;
   /** Bound on one guard request to Vibe. */
   requestTimeoutMs?: number;
 }
@@ -159,6 +165,10 @@ export class AcpWireGuard {
     const params = record(message.params);
     if (method && id !== undefined) this.clientRequests.set(JSON.stringify(id), { method, params: params ?? {} });
     if (method === "session/prompt") return this.clientPrompt(message, id);
+    if (this.policy.refuseResume && (method === "session/resume" || method === "session/load") && typeof params?.sessionId === "string") {
+      this.evidence.missingSessionId = params.sessionId;
+      return this.replyToClient(id, { code: MISSING_SESSION_CODE, message: `Session not found: ${params.sessionId}` });
+    }
     if (method === "session/new" && this.resumeFailedUnverified) {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: "[paperclip-guard] refusing a fresh session: the resume failed without proof that the session is gone" });
     }
@@ -271,7 +281,8 @@ export class AcpWireGuard {
     } else if (
       code === MISSING_SESSION_CODE &&
       typeof requested === "string" &&
-      (data?.session_id === requested || message.includes(requested))
+      data?.session_id === requested &&
+      message === `Session not found: ${requested}`
     ) {
       this.evidence.missingSessionId = requested;
       return;

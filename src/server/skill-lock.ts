@@ -35,7 +35,12 @@ async function lockKey(vibeHome: string): Promise<string> {
   }
 }
 
-export async function withSkillSyncLock<T>(vibeHome: string, fn: () => Promise<T>): Promise<T> {
+/**
+ * `signal` bounds the wait behind another holder: when it aborts first, `fn`
+ * never runs and this rejects with the signal's reason. A sync that has
+ * started always completes, so a mutation is never abandoned halfway.
+ */
+export async function withSkillSyncLock<T>(vibeHome: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const key = await lockKey(vibeHome);
   const previous = locks.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -45,12 +50,37 @@ export async function withSkillSyncLock<T>(vibeHome: string, fn: () => Promise<T
   // Queue behind the previous holder; the chain never rejects.
   const tail = previous.then(() => current, () => current);
   locks.set(key, tail);
-  await previous.catch(() => {});
-  try {
-    return await fn();
-  } finally {
+  const settled = () => {
     release();
     // Drop the map entry only when no newer waiter queued behind us.
     if (locks.get(key) === tail) locks.delete(key);
+  };
+  if (signal) {
+    const aborted = await waitOrAbort(previous.catch(() => {}), signal);
+    if (aborted) {
+      // Later waiters stay queued behind the real holder, not behind this one.
+      void previous.catch(() => {}).then(settled);
+      throw signal.reason ?? new Error("Skill sync wait aborted");
+    }
+  } else {
+    await previous.catch(() => {});
   }
+  try {
+    return await fn();
+  } finally {
+    settled();
+  }
+}
+
+/** Resolves true when `signal` aborted before `wait` finished. */
+function waitOrAbort(wait: Promise<void>, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => resolve(true);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void wait.then(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(signal.aborted);
+    });
+  });
 }

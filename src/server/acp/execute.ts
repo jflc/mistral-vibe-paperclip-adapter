@@ -65,6 +65,16 @@ function urlPassword(value: string): string[] {
 }
 
 /** Exact secret values first, then the shared pattern redaction (URL passwords, bearer tokens, `key=value`). */
+/** Redacts every string anywhere in a result, nested diagnostics included. */
+function redactDeep<T>(value: T, redact: (text: string) => string): T {
+  if (typeof value === "string") return redact(value) as T;
+  if (Array.isArray(value)) return value.map((entry) => redactDeep(entry, redact)) as T;
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactDeep(entry, redact)])) as T;
+  }
+  return value;
+}
+
 function redactor(secrets: readonly string[]) {
   const values = secrets.filter((value) => value.length >= 6);
   return (text: string) => redactDiagnosticText(values.reduce((acc, value) => acc.split(value).join("[redacted]"), text));
@@ -174,7 +184,13 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
     // The reconciler takes the per-home lock and checks its postconditions
     // before returning; selected skills are not given to the engine, because
     // for a custom agent they would only change its session fingerprint.
-    await syncSkillsForRun(ctx.config, ctx.onLog, scope);
+    try {
+      await syncSkillsForRun(ctx.config, ctx.onLog, scope, deadline.signal);
+    } catch (error) {
+      // The run ended while it waited for another sync of this home; nothing was changed.
+      if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
+      throw error;
+    }
     if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
 
     const mcpServers = ctx.runtimeMcp?.getServers() ?? [];
@@ -201,13 +217,18 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
       leftovers.forced += report.forced;
       leftovers.survivors += report.survivors;
     };
-    const attempt = async (stored: Record<string, unknown> | null): Promise<Attempt> => {
+    // The engine keeps its own record of the session, which it reopens even
+    // when Paperclip stored no ACP params. After an engine switch that record is
+    // stale next to the session Paperclip tracks, so the first attempt must not
+    // resume anything: the engine starts a fresh session with the full prompt.
+    const attempt = async (stored: Record<string, unknown> | null, refuseResume = false): Promise<Attempt> => {
       const evidence = createEvidence();
       const executor = createAcpxEngineExecutor({
         createRuntime: guardedRuntimeFactory(createAcpRuntime, {
           evidence,
           launchEnv: launch.env,
           onAgentSpawn: (pid) => agentGroups.add(pid),
+          redact,
           policy: {
             approvalMode: settings.approvalMode,
             model: config.model,
@@ -215,6 +236,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
             maxTurns: config.maxTurns,
             requiresMcp: hasMcp,
             isSupportedVersion: isSupportedVibeAcpVersion,
+            refuseResume,
           },
         }),
         warmHandles: new Map(),
@@ -241,10 +263,11 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
     // Only an ACP-shaped stored session can resume; a CLI session id is not
     // handed over, so switching engines starts fresh with the full prompt.
     const storedParams = parseAcpSessionParams(ctx.runtime.sessionParams);
+    const legacySession = !storedParams && Boolean(ctx.runtime.sessionParams);
     let outcome: Attempt;
     let recoveredSessionId: string | null = null;
     try {
-      outcome = await attempt(storedParams);
+      outcome = await attempt(storedParams, legacySession);
       // The engine does not recover from a missing session. Vibe's own "not
       // found" for exactly the id it was asked to resume (the guard matches it),
       // before any prompt left, is the only reason to start a fresh session: the
@@ -252,8 +275,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
       // saved record even when Paperclip stored no params, so this does not
       // depend on them.
       if (outcome.evidence.missingSessionId !== null && !outcome.evidence.promptForwarded && !deadline.signal.aborted) {
-        recoveredSessionId = outcome.evidence.missingSessionId;
-        await ctx.onLog("stderr", "[paperclip-vibe] The stored Vibe session no longer exists; starting a fresh session\n");
+        if (!legacySession) recoveredSessionId = outcome.evidence.missingSessionId;
+        await ctx.onLog("stderr", `[paperclip-vibe] ${legacySession ? "The stored session belongs to the CLI engine" : "The stored Vibe session no longer exists"}; starting a fresh session\n`);
         outcome = await attempt(null);
       }
     } finally {
@@ -263,7 +286,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
     if (leftovers.found > 0) {
       await ctx.onLog("stderr", `[paperclip-vibe] Stopped ${leftovers.found} leftover process group(s) after the run${leftovers.survivors > 0 ? `; ${leftovers.survivors} could not be stopped` : ""}\n`).catch(() => {});
     }
-    return mapAcpResult(outcome.result, {
+    return redactDeep(mapAcpResult(outcome.result, {
       evidence: outcome.evidence,
       config,
       settings,
@@ -271,10 +294,10 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
       deadlineTimedOut: outcome.deadlineTimedOut,
       hostCancelled: outcome.hostCancelled,
       redact,
-      legacySession: !storedParams && Boolean(ctx.runtime.sessionParams),
+      legacySession,
       recoveredSessionId,
       reaped: leftovers,
-    });
+    }), redact);
   } finally {
     deadline.dispose();
   }

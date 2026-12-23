@@ -13,7 +13,9 @@
 // FAKE_SLOW_START_MS (delay before answering initialize), FAKE_NO_RESUME_CAP,
 // FAKE_RESUME_ERROR=generic (a missing-session error that names no session),
 // $VIBE_HOME/fake-control.json {"busy":true,"resumeError":"generic"} (same, changeable between runs),
-// FAKE_STDERR_ECHO (print the run's tokens to stderr).
+// FAKE_STDERR_ECHO (print the run's tokens to stderr),
+// $VIBE_HOME/fake-control.json {"resumeError":"invalid"} (a -32602 that names the session but says the parameters are invalid, session intact),
+// {"emptyUsage":true} (the prompt result carries `usage: {}`).
 // Behaviour switches (prompt text): RATE_LIMIT, USAGE_LIMIT, CONFIG_ERROR,
 // SPAWN (leave a grandchild), PERMISSION (ask to run a tool), HANG, SLOW, WRITE
 // (write bash-ran.txt in the cwd, as an approved tool would).
@@ -51,6 +53,7 @@ const control = () => {
   }
 };
 
+const readControl = control;
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const file = (id) => path.join(sessions, `${id}.json`);
 const load = (id) => {
@@ -87,7 +90,7 @@ async function prompt(id, params) {
     session.cost = Number((session.cost + (stopReason === "end_turn" ? 0.0042 : 0.001)).toFixed(6));
     save(session);
     update(session.id, { sessionUpdate: "usage_update", used: 1000, size: 400000, cost: { amount: session.cost, currency: "USD" }, _meta: { steps: 1 } });
-    send({ id, result: { stopReason, usage: { inputTokens: usage.input, outputTokens: usage.output, totalTokens: usage.input + usage.output } } });
+    send({ id, result: { stopReason, usage: readControl().emptyUsage ? {} : { inputTokens: usage.input, outputTokens: usage.output, totalTokens: usage.input + usage.output } } });
     running.delete(session.id);
   };
   if (/\bRATE_LIMIT\b/.test(text)) { running.delete(session.id); return fail(id, -31001, "Rate limit exceeded for mistral.", { provider: "mistral" }); }
@@ -95,6 +98,7 @@ async function prompt(id, params) {
     running.delete(session.id);
     return fail(id, -31001, "You're out of Vibe allowance. It resets on January 1, 2027.", { provider: "mistral", reason: "usage_limit", resetAt: "2027-01-01T00:00:00+00:00" });
   }
+  if (/\bLEAK\b/.test(text)) { running.delete(session.id); return fail(id, -31002, `Invalid configuration near ${process.env.PAPERCLIP_MCP_TOKEN_0} and ${process.env.PAPERCLIP_API_KEY}`, { echoed: process.env.PAPERCLIP_MCP_TOKEN_0 }); }
   if (/\bCONFIG_ERROR\b/.test(text)) { running.delete(session.id); return fail(id, -31002, "Invalid configuration: bad model"); }
   if (/\bAUTH_ERROR\b/.test(text)) { running.delete(session.id); return fail(id, -32000, "Invalid API key. Please check your API key and try again."); }
   if (/\bSPAWN\b/.test(text)) {
@@ -153,6 +157,7 @@ function handle(message) {
     case "session/load":
     case "session/resume": {
       if (process.env.FAKE_BUSY || control().busy) return fail(id, -31011, "Session is open in another process.", { session_id: params.sessionId });
+      if (control().resumeError === "invalid") return fail(id, -32602, `Invalid cwd for session: ${params.sessionId}`, { session_id: params.sessionId });
       if (process.env.FAKE_RESUME_ERROR === "generic" || control().resumeError === "generic") return fail(id, -32602, "Session not found");
       const session = load(params.sessionId);
       if (!session) return fail(id, -32602, `Session not found: ${params.sessionId}`, { session_id: params.sessionId });

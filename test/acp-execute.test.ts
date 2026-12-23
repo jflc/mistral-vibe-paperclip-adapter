@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { withSkillSyncLock } from "../src/server/skill-lock.js";
 import { fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
 
 const acpOf = (result: { resultJson?: Record<string, unknown> | null }) => (result.resultJson as { acp: Record<string, unknown> }).acp;
@@ -304,4 +305,84 @@ test("cancellation during a prompt stops it, reports no replay marker and keeps 
   assert.equal(await pidAlive(spawns(await fakeLog(harness))[0]?.pid as number), false);
   const again = await runAcp(harness, { runId: "run-2", sessionParams: result.sessionParams ?? null });
   assert.equal(again.result.errorMessage ?? null, null);
+});
+
+test("a resume error that names the session but is not 'not found' keeps the session and sends no second prompt", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const first = await runAcp(harness, { runId: "run-1" });
+  await fs.writeFile(path.join(harness.vibeHome, "fake-control.json"), JSON.stringify({ resumeError: "invalid" }));
+  const second = await runAcp(harness, { runId: "run-2", marker: "WRITE", sessionParams: first.result.sessionParams ?? null });
+  assert.ok(second.result.errorCode, "the run fails");
+  assert.equal(second.result.clearSession, false);
+  assert.equal(sessionIdOf(second.result), sessionIdOf(first.result), "the old session is kept");
+  assert.equal(acpOf(second.result).recoveredMissingSession, false);
+  assert.equal(prompts(await fakeLog(harness)).length, 1, "no prompt reached any session on the second run");
+  await assert.rejects(fs.stat(path.join(harness.cwd, "bash-ran.txt")), "no side effect");
+});
+
+test("switching from the CLI engine starts a fresh session even when the engine still has its own record", async (t) => {
+  const harness = await makeAcpHarness(t, { promptTemplate: "" });
+  const first = await runAcp(harness, { runId: "run-1" });
+  const legacy = { version: 1, sessionId: "123e4567-e89b-42d3-a456-426614174000", cwd: harness.cwd, vibeHome: harness.vibeHome };
+  const second = await runAcp(harness, { runId: "run-2", sessionParams: legacy, context: { paperclipSessionHandoffMarkdown: "HANDOFF-NOTE" } });
+  assert.equal(second.result.errorMessage ?? null, null);
+  assert.notEqual(sessionIdOf(second.result), sessionIdOf(first.result), "the stale ACP record is not reopened");
+  assert.equal(acpOf(second.result).legacySessionIgnored, true);
+  const log = await fakeLog(harness);
+  assert.equal(prompts(log).length, 2);
+  assert.match(String(prompts(log)[1]?.text), /HANDOFF-NOTE/);
+  // The new session is the one later runs resume.
+  const third = await runAcp(harness, { runId: "run-3", sessionParams: second.result.sessionParams ?? null });
+  assert.equal(sessionIdOf(third.result), sessionIdOf(second.result));
+});
+
+test("run credentials never reach the host's stderr, the result or the saved logs, even from a provider error", async (t) => {
+  const harness = await makeAcpHarness(t, {}, { FAKE_STDERR_ECHO: "1" });
+  const hostStderr: string[] = [];
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    hostStderr.push(String(chunk));
+    return (write as (...args: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write;
+  t.after(() => {
+    process.stderr.write = write;
+  });
+  const mcp = "mcp-synthetic-LEAKTOKEN1";
+  const jwt = "jwt-synthetic-LEAKTOKEN2";
+  const { result, logs } = await runAcp(harness, { marker: "LEAK", authToken: jwt, mcpServers: [{ name: "paperclip", url: "http://127.0.0.1:9/mcp", token: mcp, connectionId: "c1" }] });
+  process.stderr.write = write;
+  for (const secret of [mcp, jwt]) {
+    assert.ok(!hostStderr.join("").includes(secret), `${secret} on the host's stderr`);
+    assert.ok(!logs.join("").includes(secret), `${secret} in the logs`);
+    assert.ok(!JSON.stringify(result).includes(secret), `${secret} in the result`);
+    assert.deepEqual(await filesContaining(path.join(harness.root, "paperclip"), secret), [], `${secret} on disk`);
+  }
+  assert.equal(result.errorCode, "vibe_config_error");
+});
+
+test("a prompt result without token counts is reported as incomplete usage", async (t) => {
+  const harness = await makeAcpHarness(t);
+  await fs.writeFile(path.join(harness.vibeHome, "fake-control.json"), JSON.stringify({ emptyUsage: true }));
+  const { result } = await runAcp(harness);
+  assert.equal(result.errorMessage ?? null, null);
+  assert.equal(result.usageComplete, false);
+  assert.equal(acpOf(result).usageComplete, false);
+});
+
+test("a skill-sync queue wait ends at the run's deadline", async (t) => {
+  const harness = await makeAcpHarness(t, { timeoutSec: 1, graceSec: 0 });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const holder = withSkillSyncLock(harness.vibeHome, () => held);
+  t.after(async () => {
+    release();
+    await holder;
+  });
+  const started = Date.now();
+  const { result } = await runAcp(harness);
+  assert.equal(result.errorCode, "vibe_timeout");
+  assert.ok(Date.now() - started < 2500, `ended after ${Date.now() - started} ms`);
+  assert.equal((await fakeLog(harness)).filter((entry) => entry.ev === "spawn").length, 0);
 });

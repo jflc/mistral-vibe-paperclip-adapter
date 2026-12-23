@@ -131,6 +131,8 @@ test("only Vibe's own 'not found' for the requested id is evidence that a sessio
 
   for (const error of [
     { code: -32602, message: "Session not found" },
+    { code: -32602, message: "Invalid cwd for session: S1", data: { session_id: "S1" } },
+    { code: -32602, message: "Session not found: S1 (retry)", data: { session_id: "S2" } },
     { code: -32602, message: "Session not found: S2", data: { session_id: "S2" } },
     { code: -32603, message: "Session not found: S1", data: { session_id: "S1" } },
     { code: -32000, message: "boom" },

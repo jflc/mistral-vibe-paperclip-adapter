@@ -101,6 +101,7 @@ test("the browser parser has no runtime imports and renders every ACP event the 
 
 test("the adapter keeps the CLI engine unless an agent opts into ACP", async (t) => {
   const adapter = createServerAdapter();
+  assert.equal(adapter.requiresMaterializedRuntimeSkills, true);
   const field = adapter.getConfigSchema?.();
   assert.ok(field);
   const schema = await field;

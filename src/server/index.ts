@@ -62,6 +62,8 @@ export function createServerAdapter(): ServerAdapterModule {
     listSkills,
     syncSkills,
     supportsLocalAgentJwt: true,
+    // The reconciler links the skill sources Paperclip lists, so they must exist on disk.
+    requiresMaterializedRuntimeSkills: true,
     models,
     agentConfigurationDoc,
     getConfigSchema: () => configSchema,

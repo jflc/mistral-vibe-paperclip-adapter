@@ -110,7 +110,9 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   // Without Vibe's answer to the prompt, what it billed is not known.
   // A stopped turn may have a model request in flight that Vibe never reports.
   const interrupted = input.hostCancelled || input.deadlineTimedOut || evidence.stopReason === "cancelled";
-  out.usageComplete = !evidence.promptForwarded || (evidence.promptUsage !== null && !interrupted);
+  // Counts Vibe did not report, or an engine that already marked the usage incomplete, are not complete.
+  const counted = evidence.promptUsage !== null && evidence.promptUsage.inputTokens !== null && evidence.promptUsage.outputTokens !== null;
+  out.usageComplete = !evidence.promptForwarded || (counted && !interrupted && out.usageComplete !== false);
 
   out.resultJson = {
     ...(out.resultJson ?? {}),
