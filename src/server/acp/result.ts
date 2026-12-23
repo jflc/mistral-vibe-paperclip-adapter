@@ -52,10 +52,16 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   const { evidence, config, redact } = input;
   const out: AdapterExecutionResult = { ...result };
   const engineSucceeded = out.exitCode === 0 && !out.errorMessage && !out.errorCode;
+  // Vibe answered the turn and the engine agrees. A deadline that fired only
+  // afterwards, during the engine's cleanup, did not stop any work: reporting a
+  // timeout would make the host redo a turn whose side effects already happened.
+  const answered = engineSucceeded && evidence.verifiedSessionId !== null && evidence.promptForwarded
+    && evidence.stopReason !== null && evidence.stopReason !== "cancelled";
+  const deadlineStopped = input.deadlineTimedOut && !answered;
 
   if (input.hostCancelled) {
     Object.assign(out, { errorCode: "cancelled", errorMessage: "Run cancelled by operator", errorFamily: null, timedOut: false });
-  } else if (input.deadlineTimedOut) {
+  } else if (deadlineStopped) {
     Object.assign(out, { errorCode: "vibe_timeout", errorMessage: `Vibe timed out after ${config.timeoutSec} seconds`, errorFamily: null, timedOut: true });
   } else if (evidence.setupFailure) {
     Object.assign(out, { exitCode: 1, errorCode: "vibe_acp_setup_refused", errorMessage: evidence.setupFailure, errorFamily: "configuration" });
@@ -109,7 +115,7 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   }
   // Without Vibe's answer to the prompt, what it billed is not known.
   // A stopped turn may have a model request in flight that Vibe never reports.
-  const interrupted = input.hostCancelled || input.deadlineTimedOut || evidence.stopReason === "cancelled";
+  const interrupted = input.hostCancelled || deadlineStopped || evidence.stopReason === "cancelled";
   // Counts Vibe did not report, or an engine that already marked the usage incomplete, are not complete.
   const counted = evidence.promptUsage !== null && evidence.promptUsage.inputTokens !== null && evidence.promptUsage.outputTokens !== null;
   out.usageComplete = !evidence.promptForwarded || (counted && !interrupted && out.usageComplete !== false);

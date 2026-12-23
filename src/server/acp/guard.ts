@@ -98,7 +98,6 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-/** Splits a byte stream into lines; a character cut by a chunk boundary is decoded whole. */
 function parseMessage(line: string): Json | null {
   try {
     return record(JSON.parse(line));
@@ -107,6 +106,7 @@ function parseMessage(line: string): Json | null {
   }
 }
 
+/** Splits a byte stream into lines; a character cut by a chunk boundary is decoded whole. */
 export class LineSplitter {
   private rest = "";
   private readonly decoder = new StringDecoder("utf8");
@@ -381,7 +381,12 @@ export function interpose(child: ChildProcess, policy: GuardPolicy, evidence: Ac
   const agentIn = child.stdin!;
   const agentOut = child.stdout!;
   const clientOut = new PassThrough();
-  const guard = new AcpWireGuard(agentIn, (line) => void clientOut.write(`${line}\n`), policy, evidence);
+  // Once the agent's stdout ended nothing more can be delivered. A late answer
+  // (a setup refusal after the agent exited) must be dropped: writing after
+  // `end()` raises an 'error' event that is unhandled when nobody listens.
+  const guard = new AcpWireGuard(agentIn, (line) => {
+    if (!clientOut.writableEnded && !clientOut.destroyed) clientOut.write(`${line}\n`);
+  }, policy, evidence);
   const fromClient = new LineSplitter((line) => guard.fromClient(line));
   const fromAgent = new LineSplitter((line) => guard.fromAgent(line));
   const clientIn = new Writable({

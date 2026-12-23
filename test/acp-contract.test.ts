@@ -171,8 +171,28 @@ test("the environment test checks ACP readiness with no model request", async (t
   assert.equal(missing.status, "fail");
   assert.ok(missing.checks.some((check) => check.code === "acp_command"));
 
+  const managed = await testEnvironment(ctx({ ...harness.config, env: { ...(harness.config.env as object), PAPERCLIP_API_KEY: "x" } }));
+  assert.equal(managed.status, "fail", "a run refuses a key Paperclip manages, so the test does too");
+  assert.ok(managed.checks.some((check) => check.code === "env" && check.level === "error"));
+
+  const auto = await testEnvironment(ctx({ ...harness.config, approvalPolicy: "auto-approve" }));
+  assert.ok(auto.checks.some((check) => check.code === "approval" && check.level === "warn"));
+
   const keyless = await makeAcpHarness(t);
   (keyless.config.env as Record<string, string>).MISTRAL_API_KEY = "";
   const unknown = await testEnvironment(ctx(keyless.config));
   assert.ok(unknown.checks.some((check) => check.code === "billing_identity" && /unknown/.test(check.message)));
+});
+
+test("the environment test finds the agent command through the PATH the agent is configured with", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const bin = path.join(harness.root, "bin");
+  await fs.mkdir(bin);
+  await fs.symlink(FAKE_ACP, path.join(bin, "configured-vibe-acp"));
+  const env = harness.config.env as Record<string, string>;
+  const config = { ...harness.config, acpCommand: "configured-vibe-acp", env: { ...env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } };
+  const found = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config } as never);
+  assert.equal(found.status, "pass", JSON.stringify(found.checks));
+  const hostOnly = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: { ...config, env } } as never);
+  assert.ok(hostOnly.checks.some((check) => check.code === "acp_command" && check.level === "error"), "the host's own PATH does not know the command");
 });

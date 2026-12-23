@@ -238,3 +238,36 @@ test("writing to an agent that already closed its stdin is not an uncaught excep
   }
   await new Promise((resolve) => setTimeout(resolve, 50));
 });
+
+test("an answer the guard has for the engine after the agent's stdout ended is dropped, not an unhandled error", async () => {
+  // The agent answers session/new, then ends its stdout and exits while the guard waits for set_config_option.
+  const agent = `
+    let rest = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      rest += chunk;
+      let index;
+      while ((index = rest.indexOf("\\n")) >= 0) {
+        const message = JSON.parse(rest.slice(0, index));
+        rest = rest.slice(index + 1);
+        if (message.method === "session/new") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { sessionId: "S1" } }) + "\\n");
+        if (message.method === "session/set_config_option") process.stdout.end(() => setTimeout(() => process.exit(0), 100));
+      }
+    });`;
+  const uncaught: string[] = [];
+  const onUncaught = (error: Error) => void uncaught.push(error.message);
+  process.on("uncaughtException", onUncaught);
+  const evidence = createEvidence();
+  try {
+    const child = spawn(process.execPath, ["-e", agent], { stdio: ["pipe", "pipe", "pipe"] });
+    interpose(child, policy, evidence);
+    const exited = new Promise((resolve) => child.once("close", resolve));
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: {} })}\n`);
+    await exited;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } finally {
+    process.off("uncaughtException", onUncaught);
+  }
+  assert.deepEqual(uncaught, []);
+  assert.ok(evidence.setupFailure, "the session was refused, since the policy could not be applied");
+});

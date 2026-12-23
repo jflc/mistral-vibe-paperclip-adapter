@@ -64,8 +64,7 @@ function urlPassword(value: string): string[] {
   }
 }
 
-/** Exact secret values first, then the shared pattern redaction (URL passwords, bearer tokens, `key=value`). */
-/** Redacts every string anywhere in a result, nested diagnostics included. */
+/** Redacts every string anywhere in a value, nested diagnostics included. */
 function redactDeep<T>(value: T, redact: (text: string) => string): T {
   if (typeof value === "string") return redact(value) as T;
   if (Array.isArray(value)) return value.map((entry) => redactDeep(entry, redact)) as T;
@@ -75,21 +74,57 @@ function redactDeep<T>(value: T, redact: (text: string) => string): T {
   return value;
 }
 
-function redactor(secrets: readonly string[]) {
-  const values = secrets.filter((value) => value.length >= 6);
+/**
+ * The session identity the host stores and hands back on the next run. It is
+ * ids, paths and hashes, never credentials, and it must come back unchanged:
+ * redacting a path or id that happens to contain a secret-looking value (a URL
+ * password such as `postgres`) would corrupt the stored session.
+ */
+const SESSION_IDENTITY_FIELDS = ["sessionParams", "sessionId", "sessionDisplayId"] as const;
+
+/** Redacts every string in a result except the session identity. */
+function redactResult(result: AdapterExecutionResult, redact: (text: string) => string): AdapterExecutionResult {
+  const out = redactDeep(result, redact);
+  for (const field of SESSION_IDENTITY_FIELDS) {
+    if (field in result) (out as unknown as Record<string, unknown>)[field] = result[field];
+  }
+  return out;
+}
+
+/**
+ * The forms a secret takes in output: as it is, JSON-escaped (log lines are
+ * JSON, so a value with a quote, backslash or newline appears escaped), and
+ * for a multi-line value such as a key, each line on its own (output is
+ * redacted line by line, so the whole value never appears in one piece).
+ */
+function secretForms(secret: string): string[] {
+  const lines = secret.split(/\r?\n/).map((line) => line.trim());
+  return [secret, JSON.stringify(secret).slice(1, -1), ...(lines.length > 1 ? lines : [])];
+}
+
+/**
+ * Exact secret values first, longest first so a secret that contains another
+ * is replaced whole, then the shared pattern redaction (URL passwords, bearer
+ * tokens, `key=value`).
+ */
+export function redactor(secrets: readonly string[]) {
+  const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= 6).sort((a, b) => b.length - a.length);
   return (text: string) => redactDiagnosticText(values.reduce((acc, value) => acc.split(value).join("[redacted]"), text));
 }
 
 /** The engine writes the agent's stderr below its state dir; keep run tokens out of it. */
 async function scrubRunStderr(stateDir: string, runId: string, redact: (text: string) => string): Promise<void> {
   const file = path.join(stateDir, "run-stderr", `${runId}.log`);
+  let text: string;
   try {
-    const text = await fs.readFile(file, "utf8");
-    const clean = redact(text);
-    if (clean !== text) await fs.writeFile(file, clean, { mode: 0o600 });
+    text = await fs.readFile(file, "utf8");
   } catch {
-    // No stderr file, nothing to scrub.
+    return; // No stderr file, nothing to scrub.
   }
+  const clean = redact(text);
+  if (clean === text) return;
+  // A log that cannot be rewritten must not stay behind with the credential in it.
+  await fs.writeFile(file, clean, { mode: 0o600 }).catch(() => fs.rm(file, { force: true })).catch(() => {});
 }
 
 function engineConfig(config: VibeAdapterConfig, settings: AcpSettings): Record<string, unknown> {
@@ -119,12 +154,12 @@ function engineConfig(config: VibeAdapterConfig, settings: AcpSettings): Record<
   };
 }
 
-function setupError(error: unknown): AdapterExecutionResult {
+function setupError(error: unknown, redact: (text: string) => string): AdapterExecutionResult {
   return {
     exitCode: null,
     signal: null,
     timedOut: false,
-    errorMessage: error instanceof Error ? error.message : String(error),
+    errorMessage: redact(error instanceof Error ? error.message : String(error)),
     errorCode: error instanceof UnsupportedExecutionTargetError ? "unsupported_execution_target" : "vibe_adapter_setup_error",
     errorFamily: "configuration",
     clearSession: false,
@@ -154,15 +189,22 @@ interface Attempt {
   hostCancelled: boolean;
 }
 
+/** What the failure path may use to keep the run's credentials out of an error message. */
+interface RunRedaction {
+  redact: (text: string) => string;
+}
+
 export async function executeAcp(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  // The run token is known before anything can fail; the rest joins once the run's secrets are.
+  const redaction: RunRedaction = { redact: redactor(ctx.authToken ? [ctx.authToken] : []) };
   try {
-    return await executeAcpInternal(ctx);
+    return await executeAcpInternal(ctx, redaction);
   } catch (error) {
-    return setupError(error);
+    return setupError(error, redaction.redact);
   }
 }
 
-async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRedaction): Promise<AdapterExecutionResult> {
   const targetError = unsupportedExecutionTargetMessage(ctx.executionTarget, ctx.executionTransport?.remoteExecution);
   if (targetError) throw new UnsupportedExecutionTargetError(targetError);
   await ctx.onCancellationReady?.();
@@ -200,6 +242,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
       mcpServers,
     });
     const redact = redactor([...launch.secrets, ...secretValues(ctx, config)]);
+    redaction.redact = redact;
     const createAcpRuntime = await loadCreateAcpRuntime();
     const hasMcp = mcpServers.length > 0;
     const { runtimeMcp: _runtimeMcp, ...base } = ctx;
@@ -217,11 +260,12 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
       leftovers.forced += report.forced;
       leftovers.survivors += report.survivors;
     };
-    // The engine keeps its own record of the session, which it reopens even
-    // when Paperclip stored no ACP params. After an engine switch that record is
-    // stale next to the session Paperclip tracks, so the first attempt must not
-    // resume anything: the engine starts a fresh session with the full prompt.
-    const attempt = async (stored: Record<string, unknown> | null, refuseResume = false): Promise<Attempt> => {
+    // The engine keeps its own record of the session, which it reopens whenever
+    // it is given no stored params. Without ACP params from Paperclip (a first
+    // run, a session reset or cleared, or params from the CLI engine) that
+    // record is stale next to the session Paperclip tracks, so such an attempt
+    // refuses every resume: the engine starts a fresh session with the full prompt.
+    const attempt = async (stored: Record<string, unknown> | null, refuseResume: boolean): Promise<Attempt> => {
       const evidence = createEvidence();
       const executor = createAcpxEngineExecutor({
         createRuntime: guardedRuntimeFactory(createAcpRuntime, {
@@ -251,6 +295,11 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
         runtime: { ...ctx.runtime, sessionParams: stored, sessionId: null },
         signal: deadline.signal,
         onLog: (stream, chunk) => ctx.onLog(stream, redact(chunk)),
+        // The agent is started as the leader of its own process group, but the
+        // engine reports no group; without it the host can only signal the pid.
+        ...(ctx.onSpawn && process.platform !== "win32"
+          ? { onSpawn: (meta: Parameters<NonNullable<AdapterExecutionContext["onSpawn"]>>[0]) => ctx.onSpawn!({ ...meta, processGroupId: meta.processGroupId ?? meta.pid }) }
+          : {}),
       };
       try {
         const result = await executor(engineCtx);
@@ -261,23 +310,29 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
     };
 
     // Only an ACP-shaped stored session can resume; a CLI session id is not
-    // handed over, so switching engines starts fresh with the full prompt.
+    // handed over, so switching engines starts fresh with the full prompt. The
+    // same holds when Paperclip stored nothing: a reset session stays reset.
     const storedParams = parseAcpSessionParams(ctx.runtime.sessionParams);
     const legacySession = !storedParams && Boolean(ctx.runtime.sessionParams);
     let outcome: Attempt;
     let recoveredSessionId: string | null = null;
     try {
-      outcome = await attempt(storedParams, legacySession);
+      outcome = await attempt(storedParams, storedParams === null);
       // The engine does not recover from a missing session. Vibe's own "not
       // found" for exactly the id it was asked to resume (the guard matches it),
       // before any prompt left, is the only reason to start a fresh session: the
       // full prompt and handoff are rebuilt. The engine can resume from its own
       // saved record even when Paperclip stored no params, so this does not
-      // depend on them.
+      // depend on them. The replacement must not reopen that record either.
       if (outcome.evidence.missingSessionId !== null && !outcome.evidence.promptForwarded && !deadline.signal.aborted) {
-        if (!legacySession) recoveredSessionId = outcome.evidence.missingSessionId;
-        await ctx.onLog("stderr", `[paperclip-vibe] ${legacySession ? "The stored session belongs to the CLI engine" : "The stored Vibe session no longer exists"}; starting a fresh session\n`);
-        outcome = await attempt(null);
+        if (storedParams !== null) recoveredSessionId = outcome.evidence.missingSessionId;
+        const reason = legacySession
+          ? "The stored session belongs to the CLI engine"
+          : storedParams !== null
+            ? "The stored Vibe session no longer exists"
+            : "The engine's own session record was not reopened";
+        await ctx.onLog("stderr", `[paperclip-vibe] ${reason}; starting a fresh session\n`);
+        outcome = await attempt(null, true);
       }
     } finally {
       // Also when the engine threw: its stderr log can hold run credentials.
@@ -286,7 +341,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext): Promise<Adapter
     if (leftovers.found > 0) {
       await ctx.onLog("stderr", `[paperclip-vibe] Stopped ${leftovers.found} leftover process group(s) after the run${leftovers.survivors > 0 ? `; ${leftovers.survivors} could not be stopped` : ""}\n`).catch(() => {});
     }
-    return redactDeep(mapAcpResult(outcome.result, {
+    return redactResult(mapAcpResult(outcome.result, {
       evidence: outcome.evidence,
       config,
       settings,

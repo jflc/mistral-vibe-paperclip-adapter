@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { redactor } from "../src/server/acp/execute.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
 import { fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
 
@@ -334,6 +335,52 @@ test("switching from the CLI engine starts a fresh session even when the engine 
   // The new session is the one later runs resume.
   const third = await runAcp(harness, { runId: "run-3", sessionParams: second.result.sessionParams ?? null });
   assert.equal(sessionIdOf(third.result), sessionIdOf(second.result));
+});
+
+test("a run without stored session params does not reopen the engine's own record of an earlier session", async (t) => {
+  const harness = await makeAcpHarness(t, { promptTemplate: "" });
+  const first = await runAcp(harness, { runId: "run-1" });
+  // Paperclip reset the session, or cleared it after a failure: nothing is stored, but the engine still has its record.
+  const second = await runAcp(harness, { runId: "run-2", sessionParams: null, context: { paperclipSessionHandoffMarkdown: "HANDOFF-NOTE" } });
+  assert.equal(second.result.errorMessage ?? null, null, JSON.stringify(second.result));
+  assert.notEqual(sessionIdOf(second.result), sessionIdOf(first.result), "the old session is not reopened");
+  assert.equal(acpOf(second.result).legacySessionIgnored, false, "this is a reset, not an engine switch");
+  const log = await fakeLog(harness);
+  assert.equal(log.filter((entry) => entry.ev === "rpc" && entry.method === "session/resume").length, 0, "Vibe was never asked to resume");
+  assert.match(String(prompts(log)[1]?.text), /HANDOFF-NOTE/);
+  assert.doesNotMatch(String(prompts(log)[1]?.text), /Resume Delta/);
+  const third = await runAcp(harness, { runId: "run-3", sessionParams: second.result.sessionParams ?? null });
+  assert.equal(sessionIdOf(third.result), sessionIdOf(second.result), "later runs resume the new session");
+});
+
+test("a credential that also appears in the session identity does not corrupt the stored session", async (t) => {
+  // The word is both a secret value and the name of the workspace directory.
+  const harness = await makeAcpHarness(t, { promptTemplate: "" }, { DB_PASSWORD: "workspace" });
+  const context = { paperclipWake: { reason: "issue_assigned", issue: { id: "i1", identifier: "T-1", title: "Title", status: "todo" }, commentIds: [], latestCommentId: null, comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, truncated: false, fallbackFetchNeeded: false } };
+  const first = await runAcp(harness, { runId: "run-1", context });
+  assert.equal(first.result.errorMessage ?? null, null, JSON.stringify(first.result));
+  assert.equal(first.result.sessionParams?.cwd, harness.cwd, "the stored path is the real one");
+  const second = await runAcp(harness, { runId: "run-2", sessionParams: first.result.sessionParams ?? null, context });
+  assert.equal(sessionIdOf(second.result), sessionIdOf(first.result));
+  assert.match(String(prompts(await fakeLog(harness))[1]?.text), /^## Paperclip Resume Delta/, "the stored session is still recognised as resumable");
+});
+
+test("the host is told the agent's process group, since the agent leads its own", { skip: process.platform === "win32" }, async (t) => {
+  const harness = await makeAcpHarness(t);
+  const spawned: Array<{ pid: number; processGroupId: number | null }> = [];
+  const { result } = await runAcp(harness, { onSpawn: (_pid, meta) => void spawned.push(meta) });
+  assert.equal(result.errorMessage ?? null, null);
+  assert.ok(spawned.length > 0, "the engine reported the agent");
+  for (const meta of spawned) assert.equal(meta.processGroupId, meta.pid);
+});
+
+test("redaction replaces overlapping, JSON-escaped and multi-line secrets whole", () => {
+  const key = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0B\n-----END KEY-----";
+  const redact = redactor(["abcdef", "abcdef123456", 'pa"ss\\word', key]);
+  assert.equal(redact("x abcdef123456 y"), "x [redacted] y", "the longer secret goes whole, not leaving its tail");
+  assert.equal(redact(JSON.stringify({ value: 'pa"ss\\word' })), JSON.stringify({ value: "[redacted]" }), "a log line carries the escaped form");
+  assert.equal(redact(JSON.stringify({ text: key })), JSON.stringify({ text: "[redacted]" }));
+  assert.equal(redact("MIIEvQIBADANBgkqhkiG9w0B"), "[redacted]", "a line of a multi-line secret is known on its own");
 });
 
 test("run credentials never reach the host's stderr, the result or the saved logs, even from a provider error", async (t) => {

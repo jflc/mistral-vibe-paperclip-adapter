@@ -67,7 +67,7 @@ export interface RunOptions {
   signal?: AbortSignal;
   mcpServers?: Array<{ name: string; url: string; token: string; connectionId: string }>;
   context?: Record<string, unknown>;
-  onSpawn?: (pid: number) => void;
+  onSpawn?: (pid: number, meta: { pid: number; processGroupId: number | null }) => void;
 }
 
 export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Promise<{ result: AdapterExecutionResult; logs: string[] }> {
@@ -85,7 +85,7 @@ export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Pro
       logs.push(chunk);
     },
     onMeta: async () => {},
-    onSpawn: async (spawned: { pid: number }) => options.onSpawn?.(spawned.pid),
+    onSpawn: async (spawned: { pid: number; processGroupId: number | null }) => options.onSpawn?.(spawned.pid, spawned),
     ...(options.mcpServers ? { runtimeMcp: { getServers: () => options.mcpServers! } } : {}),
   } as unknown as AdapterExecutionContext;
   const result = await executeAcp(ctx);

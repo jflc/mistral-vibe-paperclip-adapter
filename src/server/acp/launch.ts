@@ -44,15 +44,17 @@ export interface GuardedLaunch {
 }
 
 /** Longest stretch of an unterminated stderr line held back, so a line with no newline cannot grow without bound. */
-const STDERR_PARTIAL_LIMIT = 64 * 1024;
+export const STDERR_PARTIAL_LIMIT = 64 * 1024;
+/** What stays unwritten when that limit is hit: room for a credential that the next chunk completes. */
+const STDERR_TAIL_KEEP = 1024;
 
 /**
  * Replaces the child's stderr with a redacted copy. The engine writes what it
  * reads from stderr to its saved log and to this process's stderr as it
  * arrives, so a credential must be gone before it gets there. Redaction is
- * per line: a credential never contains a newline.
+ * per line, so the redactor also knows each line of a multi-line credential.
  */
-function redactChildStderr(child: ReturnType<typeof spawn>, redact: (text: string) => string): void {
+export function redactChildStderr(child: ReturnType<typeof spawn>, redact: (text: string) => string): void {
   const source = child.stderr;
   if (!source) return;
   const clean = new PassThrough();
@@ -69,9 +71,12 @@ function redactChildStderr(child: ReturnType<typeof spawn>, redact: (text: strin
       rest = rest.slice(end + 1);
     }
     if (rest.length > STDERR_PARTIAL_LIMIT) {
-      // Keep the tail whole: a credential cut at the boundary would escape redaction.
-      emit(rest.slice(0, -1024));
-      rest = rest.slice(-1024);
+      // Redact before cutting: a credential inside the held text is replaced
+      // whole, and only the tail a later chunk can still complete stays raw.
+      const cleaned = redact(rest);
+      const keep = Math.min(cleaned.length, STDERR_TAIL_KEEP);
+      clean.write(cleaned.slice(0, cleaned.length - keep));
+      rest = cleaned.slice(cleaned.length - keep);
     }
   });
   let finished = false;

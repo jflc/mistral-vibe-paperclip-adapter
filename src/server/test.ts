@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
-import { ensureAbsoluteDirectory, ensureCommandResolvable } from "@paperclipai/adapter-utils/server-utils";
+import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
 import { checkDedicatedVibeHome, readConfig } from "./config.js";
 import { acpAgentVersion, checkInitializeResult } from "./acp/guard.js";
@@ -36,7 +36,14 @@ async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<t
     checks.push({ code: "acp_settings", level: "error", message: error instanceof Error ? error.message : String(error) });
     return checks;
   }
-  const env: Record<string, string> = { ...config.env, PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" };
+  // A run refuses these keys, so the probe must not pass them off as usable.
+  const managed = Object.keys(config.env).find((key) => isForbiddenConfigEnvKey(key));
+  if (managed) {
+    checks.push({ code: "env", level: "error", message: `Environment variable ${managed} is managed by Paperclip` });
+    return checks;
+  }
+  // Host defaults first: a PATH or HOME the agent configures is what its run uses, so it decides where the command is found.
+  const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...config.env };
   if (config.vibeHome) env.VIBE_HOME = config.vibeHome;
   try {
     await ensureCommandResolvable(support.acpCommand, config.cwd, env);
@@ -59,6 +66,9 @@ async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<t
     message: env.MISTRAL_API_KEY?.trim() ? "Usage is attributed to Mistral as metered API use (MISTRAL_API_KEY is set)." : "Billing type is reported as unknown: no MISTRAL_API_KEY is configured.",
   });
   checks.push({ code: "auth", level: "info", message: "Authentication is not checked by this probe: it makes no model request." });
+  if (config.approvalPolicy === "auto-approve") {
+    checks.push({ code: "approval", level: "warn", message: "auto-approve allows every Vibe tool call without confirmation.", hint: "Use accept-edits or ask unless this workspace is fully isolated." });
+  }
   return checks;
 }
 
