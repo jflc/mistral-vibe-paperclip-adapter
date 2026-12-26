@@ -1,9 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
-import { ensureAbsoluteDirectory, ensureCommandResolvable } from "@paperclipai/adapter-utils/server-utils";
+import { type AdapterEnvironmentCheck, type AdapterEnvironmentTestContext, type AdapterEnvironmentTestResult, type AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
 import { checkDedicatedVibeHome, readConfig } from "./config.js";
+import { acpAgentVersion, checkInitializeResult } from "./acp/guard.js";
+import { probeAcpInitialize } from "./acp/probe.js";
+import { redactor, secretValues } from "./acp/redact.js";
+import { checkAcpSupport, isSupportedVibeAcpVersion } from "./acp/settings.js";
 import { buildEnvironment, probeVibe, requiredVibeFlags } from "./runtime.js";
 import { unsupportedExecutionTargetMessage } from "./target.js";
 
@@ -16,6 +20,59 @@ function result(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult
 
 async function pathExists(value: string): Promise<boolean> {
   return fs.stat(value).then(() => true).catch(() => false);
+}
+
+/**
+ * The experimental ACP engine's readiness: its settings are verifiable, the
+ * agent starts and answers `initialize` with a supported version and the
+ * capabilities the prototype uses. Nothing here calls a model or needs a
+ * credential, so a passing probe says nothing about authentication.
+ */
+async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<typeof readConfig>, raw: Record<string, unknown>): Promise<AdapterEnvironmentCheck[]> {
+  let support: ReturnType<typeof checkAcpSupport>;
+  try {
+    support = checkAcpSupport(config, raw);
+    checks.push({ code: "acp_settings", level: "info", message: "Settings are supported by the experimental ACP engine." });
+  } catch (error) {
+    checks.push({ code: "acp_settings", level: "error", message: error instanceof Error ? error.message : String(error) });
+    return checks;
+  }
+  // A run refuses these keys, so the probe must not pass them off as usable.
+  const managed = Object.keys(config.env).find((key) => isForbiddenConfigEnvKey(key));
+  if (managed) {
+    checks.push({ code: "env", level: "error", message: `Environment variable ${managed} is managed by Paperclip` });
+    return checks;
+  }
+  // Host defaults first: a PATH or HOME the agent configures is what its run uses, so it decides where the command is found.
+  const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...config.env };
+  if (config.vibeHome) env.VIBE_HOME = config.vibeHome;
+  try {
+    await ensureCommandResolvable(support.acpCommand, config.cwd, env);
+  } catch (error) {
+    checks.push({ code: "acp_command", level: "error", message: error instanceof Error ? error.message : String(error), hint: "Install Mistral Vibe (it provides vibe-acp) or set acpCommand." });
+    return checks;
+  }
+  // The agent's own error text can echo its environment; the report must not carry the configured credentials.
+  const redact = redactor(secretValues(undefined, config));
+  const probe = await probeAcpInitialize(support.acpCommand, config.cwd, env, undefined, redact);
+  if (!probe.ok) {
+    checks.push({ code: "acp_initialize", level: "error", message: `${support.acpCommand} did not answer initialize: ${redact(probe.error)}` });
+    return checks;
+  }
+  const refusal = checkInitializeResult(probe.result, { isSupportedVersion: isSupportedVibeAcpVersion, requiresMcp: false });
+  checks.push(refusal
+    ? { code: "acp_initialize", level: "error", message: refusal, hint: "The prototype is verified against Vibe 3.2.8 and later 3.2 releases." }
+    : { code: "acp_initialize", level: "info", message: `${support.acpCommand} ${acpAgentVersion(probe.result)} supports session resume.` });
+  checks.push({
+    code: "billing_identity",
+    level: "info",
+    message: env.MISTRAL_API_KEY?.trim() ? "Usage is attributed to Mistral as metered API use (MISTRAL_API_KEY is set)." : "Billing type is reported as unknown: no MISTRAL_API_KEY is configured.",
+  });
+  checks.push({ code: "auth", level: "info", message: "Authentication is not checked by this probe: it makes no model request." });
+  if (config.approvalPolicy === "auto-approve") {
+    checks.push({ code: "approval", level: "warn", message: "auto-approve allows every Vibe tool call without confirmation.", hint: "Use accept-edits or ask unless this workspace is fully isolated." });
+  }
+  return checks;
 }
 
 export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promise<AdapterEnvironmentTestResult> {
@@ -61,6 +118,7 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
     context: {},
     onLog: async () => {},
   } as AdapterExecutionContext;
+  if (config.executionEngine === "acp-experimental") return result(await acpChecks(checks, config, ctx.config));
   const env = buildEnvironment(probeContext, config);
   try {
     await ensureCommandResolvable(config.command, config.cwd, env);

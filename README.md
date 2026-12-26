@@ -84,6 +84,19 @@ Alternatively, inject `MISTRAL_API_KEY` or another supported provider credential
 - Vibe writes `export.json` in a temporary per-run directory. The adapter extracts only sanitized session, usage, cost, model, outcome, and warning fields, then deletes the directory. Vibe's effective config and full export are not returned to Paperclip.
 - This package intentionally supports local-host execution only. It does not start a listener, tunnel, or remote service.
 
+## Experimental ACP execution (opt-in)
+
+Set `executionEngine: "acp-experimental"` to run an agent through the shared Paperclip ACP engine and `vibe-acp` (3.2.8 or a later 3.2 patch) instead of the Vibe CLI. The default is `"cli"` and is unchanged. `acpCommand` (default `vibe-acp`) names the executable. Existing CLI sessions are never resumed over ACP and the reverse, so switching engines starts a fresh session.
+
+This is a prototype, not a migration. It fails closed, before any model call, for settings it cannot apply and verify: `approvalPolicy: smart-approve`, `maxPrice`, `maxTokens` and `agent`. It does not apply `trustWorkspace`. Mode, model and thinking are applied and read back before the first prompt; `maxTurns` is applied and Vibe's acceptance is checked, but not read back. See [docs/acp-prototype.md](docs/acp-prototype.md) for the parity matrix, evidence, known gaps and recommendation.
+
+The opt-in scenarios against a real `vibe-acp` use a local fake model and MCP server (no network or account). They are not part of `npm test`:
+
+```bash
+env -i PATH="$PATH" HOME="$(mktemp -d)" TMPDIR="$(mktemp -d)" \
+  node_modules/.bin/tsx test/real/acp-real-vibe.ts [scenario-substring]
+```
+
 ## Development
 
 ```bash

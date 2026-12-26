@@ -25,7 +25,7 @@ import {
   type VibeResumeEvidence,
 } from "./retry.js";
 import { buildEnvironment, assertVibeSupport, buildVibeArgs } from "./runtime.js";
-import { canResumeSession, createSessionParams, parseSessionParams, type VibeSessionParams } from "./session.js";
+import { canResumeSession, createSessionParams, parseAcpSessionParams, parseSessionParams, type VibeSessionParams } from "./session.js";
 import { syncSkillsForRun } from "./skills.js";
 import { UnsupportedExecutionTargetError, unsupportedExecutionTargetMessage } from "./target.js";
 
@@ -72,6 +72,8 @@ function promptForRun(ctx: AdapterExecutionContext, config: VibeAdapterConfig, r
 function storedSession(ctx: AdapterExecutionContext, config: VibeAdapterConfig): VibeSessionParams | null {
   const structured = parseSessionParams(ctx.runtime.sessionParams);
   if (structured) return structured;
+  // ACP-shaped params carry a session id the CLI engine must not resume.
+  if (parseAcpSessionParams(ctx.runtime.sessionParams)) return null;
   if (!ctx.runtime.sessionId) return null;
   return parseSessionParams(createSessionParams(ctx.runtime.sessionId, config.cwd, config.vibeHome));
 }
