@@ -20,12 +20,22 @@ type CreateAcpRuntime = (options: never) => ReturnType<CreateRuntime>;
  * upstream export (or a `createRuntime` that wraps the stock one) would remove
  * this; see docs/acp-prototype.md.
  */
-export async function loadCreateAcpRuntime(): Promise<CreateAcpRuntime> {
+export function loadCreateAcpRuntime(): Promise<CreateAcpRuntime> {
+  loaded ??= resolveCreateAcpRuntime().catch((error) => {
+    loaded = null;
+    throw error;
+  });
+  return loaded;
+}
+
+let loaded: Promise<CreateAcpRuntime> | null = null;
+
+async function resolveCreateAcpRuntime(): Promise<CreateAcpRuntime> {
   const engineUrl = import.meta.resolve("@paperclipai/adapter-utils/acpx-engine/execute");
   const resolved = createRequire(engineUrl).resolve("acpx/runtime");
-  const loaded = (await import(pathToFileURL(resolved).href)) as { createAcpRuntime?: CreateAcpRuntime };
-  if (typeof loaded.createAcpRuntime !== "function") throw new Error("acpx/runtime no longer exports createAcpRuntime");
-  return loaded.createAcpRuntime;
+  const module = (await import(pathToFileURL(resolved).href)) as { createAcpRuntime?: CreateAcpRuntime };
+  if (typeof module.createAcpRuntime !== "function") throw new Error("acpx/runtime no longer exports createAcpRuntime");
+  return module.createAcpRuntime;
 }
 
 export interface GuardedLaunch {
@@ -79,10 +89,7 @@ export function redactChildStderr(child: ReturnType<typeof spawn>, redact: (text
       rest = cleaned.slice(cleaned.length - keep);
     }
   });
-  let finished = false;
   const finish = () => {
-    if (finished) return;
-    finished = true;
     emit(rest + decoder.end());
     rest = "";
     clean.end();

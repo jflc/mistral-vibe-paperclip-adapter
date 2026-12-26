@@ -3,6 +3,7 @@ import path from "node:path";
 import { redactDiagnosticText, type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey, redactEnvForLogs } from "@paperclipai/adapter-utils/server-utils";
+import type { SpawnMeta } from "../cancellation.js";
 import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
 import { parseAcpSessionParams } from "../session.js";
 import { syncSkillsForRun } from "../skills.js";
@@ -80,15 +81,13 @@ function redactDeep<T>(value: T, redact: (text: string) => string): T {
  * redacting a path or id that happens to contain a secret-looking value (a URL
  * password such as `postgres`) would corrupt the stored session.
  */
-const SESSION_IDENTITY_FIELDS = ["sessionParams", "sessionId", "sessionDisplayId"] as const;
+const SESSION_IDENTITY_FIELDS = new Set<string>(["sessionParams", "sessionId", "sessionDisplayId"]);
 
 /** Redacts every string in a result except the session identity. */
 function redactResult(result: AdapterExecutionResult, redact: (text: string) => string): AdapterExecutionResult {
-  const out = redactDeep(result, redact);
-  for (const field of SESSION_IDENTITY_FIELDS) {
-    if (field in result) (out as unknown as Record<string, unknown>)[field] = result[field];
-  }
-  return out;
+  return Object.fromEntries(
+    Object.entries(result).map(([key, value]) => [key, SESSION_IDENTITY_FIELDS.has(key) ? value : redactDeep(value, redact)]),
+  ) as unknown as AdapterExecutionResult;
 }
 
 /**
@@ -265,7 +264,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     // run, a session reset or cleared, or params from the CLI engine) that
     // record is stale next to the session Paperclip tracks, so such an attempt
     // refuses every resume: the engine starts a fresh session with the full prompt.
-    const attempt = async (stored: Record<string, unknown> | null, refuseResume: boolean): Promise<Attempt> => {
+    const attempt = async (stored: Record<string, unknown> | null): Promise<Attempt> => {
       const evidence = createEvidence();
       const executor = createAcpxEngineExecutor({
         createRuntime: guardedRuntimeFactory(createAcpRuntime, {
@@ -280,7 +279,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
             maxTurns: config.maxTurns,
             requiresMcp: hasMcp,
             isSupportedVersion: isSupportedVibeAcpVersion,
-            refuseResume,
+            refuseResume: stored === null,
           },
         }),
         warmHandles: new Map(),
@@ -298,7 +297,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         // The agent is started as the leader of its own process group, but the
         // engine reports no group; without it the host can only signal the pid.
         ...(ctx.onSpawn && process.platform !== "win32"
-          ? { onSpawn: (meta: Parameters<NonNullable<AdapterExecutionContext["onSpawn"]>>[0]) => ctx.onSpawn!({ ...meta, processGroupId: meta.processGroupId ?? meta.pid }) }
+          ? { onSpawn: (meta: SpawnMeta) => ctx.onSpawn!({ ...meta, processGroupId: meta.processGroupId ?? meta.pid }) }
           : {}),
       };
       try {
@@ -317,7 +316,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     let outcome: Attempt;
     let recoveredSessionId: string | null = null;
     try {
-      outcome = await attempt(storedParams, storedParams === null);
+      outcome = await attempt(storedParams);
       // The engine does not recover from a missing session. Vibe's own "not
       // found" for exactly the id it was asked to resume (the guard matches it),
       // before any prompt left, is the only reason to start a fresh session: the
@@ -332,7 +331,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
             ? "The stored Vibe session no longer exists"
             : "The engine's own session record was not reopened";
         await ctx.onLog("stderr", `[paperclip-vibe] ${reason}; starting a fresh session\n`);
-        outcome = await attempt(null, true);
+        outcome = await attempt(null);
       }
     } finally {
       // Also when the engine threw: its stderr log can hold run credentials.

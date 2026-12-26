@@ -55,15 +55,10 @@ export async function withSkillSyncLock<T>(vibeHome: string, fn: () => Promise<T
     // Drop the map entry only when no newer waiter queued behind us.
     if (locks.get(key) === tail) locks.delete(key);
   };
-  if (signal) {
-    const aborted = await waitOrAbort(previous.catch(() => {}), signal);
-    if (aborted) {
-      // Later waiters stay queued behind the real holder, not behind this one.
-      void previous.catch(() => {}).then(settled);
-      throw signal.reason ?? new Error("Skill sync wait aborted");
-    }
-  } else {
-    await previous.catch(() => {});
+  if (await waitOrAbort(previous, signal)) {
+    // Later waiters stay queued behind the real holder, not behind this one.
+    void previous.then(settled);
+    throw signal?.reason ?? new Error("Skill sync wait aborted");
   }
   try {
     return await fn();
@@ -72,8 +67,9 @@ export async function withSkillSyncLock<T>(vibeHome: string, fn: () => Promise<T
   }
 }
 
-/** Resolves true when `signal` aborted before `wait` finished. */
-function waitOrAbort(wait: Promise<void>, signal: AbortSignal): Promise<boolean> {
+/** Waits for `wait`; resolves true when `signal` aborted before it finished. */
+function waitOrAbort(wait: Promise<void>, signal?: AbortSignal): Promise<boolean> {
+  if (!signal) return wait.then(() => false);
   if (signal.aborted) return Promise.resolve(true);
   return new Promise((resolve) => {
     const onAbort = () => resolve(true);
