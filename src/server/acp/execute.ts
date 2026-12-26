@@ -108,7 +108,9 @@ function secretForms(secret: string): string[] {
  */
 export function redactor(secrets: readonly string[]) {
   const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= 6).sort((a, b) => b.length - a.length);
-  return (text: string) => redactDiagnosticText(values.reduce((acc, value) => acc.split(value).join("[redacted]"), text));
+  const redact = (text: string) => redactDiagnosticText(values.reduce((acc, value) => acc.split(value).join("[redacted]"), text));
+  // A stream that holds text back needs to know how much of a credential can still be pending.
+  return Object.assign(redact, { longest: values[0]?.length ?? 0 });
 }
 
 /** The engine writes the agent's stderr below its state dir; keep run tokens out of it. */

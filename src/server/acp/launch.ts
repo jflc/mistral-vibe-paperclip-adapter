@@ -49,13 +49,17 @@ export interface GuardedLaunch {
   launchEnv: Record<string, string>;
   /** Called with the pid of every agent process, which leads its own process group. */
   onAgentSpawn: (pid: number) => void;
-  /** Removes this run's credentials from text. The agent's stderr passes through it before anything else sees it. */
-  redact: (text: string) => string;
+  /**
+   * Removes this run's credentials from text. The agent's stderr passes through
+   * it before anything else sees it. `longest` is the length of the longest
+   * credential it knows, which bounds what the stream must hold back.
+   */
+  redact: ((text: string) => string) & { longest?: number };
 }
 
 /** Longest stretch of an unterminated stderr line held back, so a line with no newline cannot grow without bound. */
 export const STDERR_PARTIAL_LIMIT = 64 * 1024;
-/** What stays unwritten when that limit is hit: room for a credential that the next chunk completes. */
+/** What stays unwritten at least when that limit is hit: room for a credential that the next chunk completes. */
 const STDERR_TAIL_KEEP = 1024;
 
 /**
@@ -64,9 +68,13 @@ const STDERR_TAIL_KEEP = 1024;
  * arrives, so a credential must be gone before it gets there. Redaction is
  * per line, so the redactor also knows each line of a multi-line credential.
  */
-export function redactChildStderr(child: ReturnType<typeof spawn>, redact: (text: string) => string): void {
+export function redactChildStderr(child: ReturnType<typeof spawn>, redact: GuardedLaunch["redact"]): void {
   const source = child.stderr;
   if (!source) return;
+  // A credential that a later chunk completes starts within its own length of
+  // the end of what is held, so that much stays unwritten.
+  const keepLength = Math.max(STDERR_TAIL_KEEP, redact.longest ?? 0);
+  const limit = Math.max(STDERR_PARTIAL_LIMIT, keepLength * 2);
   const clean = new PassThrough();
   const decoder = new StringDecoder("utf8");
   let rest = "";
@@ -80,11 +88,11 @@ export function redactChildStderr(child: ReturnType<typeof spawn>, redact: (text
       emit(rest.slice(0, end + 1));
       rest = rest.slice(end + 1);
     }
-    if (rest.length > STDERR_PARTIAL_LIMIT) {
+    if (rest.length > limit) {
       // Redact before cutting: a credential inside the held text is replaced
       // whole, and only the tail a later chunk can still complete stays raw.
       const cleaned = redact(rest);
-      const keep = Math.min(cleaned.length, STDERR_TAIL_KEEP);
+      const keep = Math.min(cleaned.length, keepLength);
       clean.write(cleaned.slice(0, cleaned.length - keep));
       rest = cleaned.slice(cleaned.length - keep);
     }

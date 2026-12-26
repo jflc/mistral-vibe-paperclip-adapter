@@ -2,16 +2,17 @@ import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { redactor } from "../src/server/acp/execute.js";
 import { redactChildStderr, STDERR_PARTIAL_LIMIT } from "../src/server/acp/launch.js";
 
 const SECRET = "SECRET-TOKEN-0123456789";
 const redact = (text: string) => text.split(SECRET).join("[redacted]");
 
 /** A child whose stderr is redacted, the raw pipe to write to, and what a reader of the redacted pipe gets. */
-function redactedStderr() {
+function redactedStderr(redactText: (text: string) => string = redact) {
   const source = new PassThrough();
   const child = { stderr: source } as unknown as ChildProcess;
-  redactChildStderr(child, redact);
+  redactChildStderr(child, redactText);
   const output = new Promise<string>((resolve) => {
     const chunks: string[] = [];
     child.stderr!.on("data", (chunk) => chunks.push(String(chunk)));
@@ -39,4 +40,17 @@ test("a credential cut by the length limit of an unterminated line is still reda
   assert.ok(!text.includes("SECRET"), "no part of the credential got through");
   assert.ok(text.includes("[redacted]"));
   assert.ok(text.endsWith("tail\n"));
+});
+
+test("a credential longer than the retained tail is redacted when the line limit falls inside it", async () => {
+  // 2,000 characters, written as 1,200 right after an overlong stretch and 800 later.
+  const long = Array.from({ length: 2000 }, (_, index) => String.fromCharCode(65 + ((index * 7) % 26))).join("");
+  const { source, output } = redactedStderr(redactor([long]));
+  source.write(`${"x".repeat(STDERR_PARTIAL_LIMIT)}${long.slice(0, 1200)}`);
+  source.write(`${long.slice(1200)}\n`);
+  source.end();
+  const text = await output;
+  assert.ok(!text.includes(long.slice(0, 40)), "the credential's start got through");
+  assert.ok(!text.includes(long.slice(-40)), "the credential's end got through");
+  assert.ok(text.includes("[redacted]"));
 });
