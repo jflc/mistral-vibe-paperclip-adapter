@@ -3,7 +3,8 @@ import type { ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { redactor } from "../src/server/acp/execute.js";
-import { redactChildStderr, STDERR_PARTIAL_LIMIT } from "../src/server/acp/launch.js";
+import { createEvidence } from "../src/server/acp/guard.js";
+import { guardedRuntimeFactory, redactChildStderr, STDERR_PARTIAL_LIMIT } from "../src/server/acp/launch.js";
 
 const SECRET = "SECRET-TOKEN-0123456789";
 const redact = (text: string) => text.split(SECRET).join("[redacted]");
@@ -53,4 +54,27 @@ test("a credential longer than the retained tail is redacted when the line limit
   assert.ok(!text.includes(long.slice(0, 40)), "the credential's start got through");
   assert.ok(!text.includes(long.slice(-40)), "the credential's end got through");
   assert.ok(text.includes("[redacted]"));
+});
+
+test("a launched agent reports its spawn and its exit, so a group that is already empty is not reaped later", async () => {
+  const seen: string[] = [];
+  let launch: ((input: unknown) => ChildProcess) | undefined;
+  const createRuntime = guardedRuntimeFactory(
+    ((options: { spawnAgent: (input: unknown) => ChildProcess }) => {
+      launch = options.spawnAgent;
+      return {};
+    }) as never,
+    {
+      policy: { approvalMode: "ask", model: "", thinking: "", maxTurns: 1, requiresMcp: false, isSupportedVersion: () => true },
+      evidence: createEvidence(),
+      launchEnv: {},
+      onAgentSpawn: (pid) => seen.push(`spawn ${pid}`),
+      onAgentExit: (pid) => seen.push(`exit ${pid}`),
+      redact: (text) => text,
+    },
+  );
+  createRuntime({} as never);
+  const child = launch!({ command: process.execPath, args: ["-e", "0"], options: { stdio: ["pipe", "pipe", "pipe"] } });
+  await new Promise((resolve) => child.once("exit", resolve));
+  assert.deepEqual(seen, [`spawn ${child.pid}`, `exit ${child.pid}`]);
 });

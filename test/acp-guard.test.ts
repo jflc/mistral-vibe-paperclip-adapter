@@ -16,10 +16,9 @@ const policy: GuardPolicy = {
 };
 
 /** The guard between a scripted engine and a scripted agent. */
-function wire(overrides: Partial<GuardPolicy> = {}) {
+function wire(overrides: Partial<GuardPolicy> = {}, evidence = createEvidence()) {
   const toAgent: Json[] = [];
   const toClient: Json[] = [];
-  const evidence = createEvidence();
   const guard = new AcpWireGuard({ write: (line: string) => toAgent.push(JSON.parse(line)) } as never, (line) => toClient.push(line.startsWith("{") ? JSON.parse(line) : { raw: line }), { ...policy, ...overrides }, evidence);
   const engine = (message: Json) => guard.fromClient(JSON.stringify({ jsonrpc: "2.0", ...message }));
   const agent = (message: Json) => guard.fromAgent(JSON.stringify({ jsonrpc: "2.0", ...message }));
@@ -145,6 +144,32 @@ test("only Vibe's own 'not found' for the requested id is evidence that a sessio
     assert.equal(w.toAgent.filter((message) => message.method === "session/new").length, 0, "no fresh session without proof");
     assert.match(w.toClient.at(-1)?.error.message, /without proof/);
   }
+});
+
+test("a failed resume without proof blocks a fresh session on the run's next agent process", () => {
+  // The engine retries a failed resume with a new agent process; each process has its own guard but they share the run's evidence.
+  const evidence = createEvidence();
+  const first = wire({}, evidence);
+  first.engine({ id: 2, method: "session/resume", params: { sessionId: "S1" } });
+  first.agent({ id: 2, error: { code: -32602, message: "Session not found" } });
+  const second = wire({}, evidence);
+  second.engine({ id: 3, method: "session/new", params: { cwd: "/w" } });
+  assert.equal(second.toAgent.filter((message) => message.method === "session/new").length, 0, "no fresh session without proof");
+  assert.match(second.toClient.at(-1)?.error.message, /without proof/);
+});
+
+test("a resume the guard itself refused during setup does not allow a fresh session either", async () => {
+  const evidence = createEvidence();
+  const first = wire({}, evidence);
+  await establish(first, "session/resume", "S1");
+  const [request] = first.toAgent.splice(0).filter((message) => message.method === "session/set_config_option");
+  first.agent({ id: request?.id, result: { configOptions: [{ id: "mode", currentValue: "auto-approve" }] } });
+  await nextTick();
+  assert.match(first.toClient.find((message) => message.id === 2)?.error.message, /mode=auto-approve instead of ask/);
+  const second = wire({}, evidence);
+  second.engine({ id: 3, method: "session/new", params: { cwd: "/w" } });
+  assert.equal(second.toAgent.filter((message) => message.method === "session/new").length, 0, "no fresh session after a refused resume");
+  assert.match(second.toClient.at(-1)?.error.message, /without proof/);
 });
 
 test("a session open elsewhere is recorded and not replaced", () => {

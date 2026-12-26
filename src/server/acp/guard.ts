@@ -51,6 +51,13 @@ export interface AcpEvidence {
   missingSessionId: string | null;
   /** Vibe says another process holds the session open. */
   sessionBusy: boolean;
+  /**
+   * A resume or load failed without proof that the session is gone, so no fresh
+   * session may follow. It lives here, not in the guard: the engine retries a
+   * failed resume with a new agent process, and every process gets its own
+   * guard but shares the run's evidence.
+   */
+  resumeFailedUnverified: boolean;
   /** A prompt reached Vibe: its side effects are no longer knowable. */
   promptForwarded: boolean;
   promptBlocked: number;
@@ -71,6 +78,7 @@ export function createEvidence(): AcpEvidence {
     verifiedSessionId: null,
     missingSessionId: null,
     sessionBusy: false,
+    resumeFailedUnverified: false,
     promptForwarded: false,
     promptBlocked: 0,
     stopReason: null,
@@ -146,7 +154,6 @@ export class AcpWireGuard {
   private readonly guardRequests = new Map<string, (message: Json) => void>();
   private readonly verified = new Set<string>();
   private guardSeq = 0;
-  private resumeFailedUnverified = false;
   private closed = false;
 
   constructor(
@@ -169,7 +176,7 @@ export class AcpWireGuard {
       this.evidence.missingSessionId = params.sessionId;
       return this.replyToClient(id, { code: MISSING_SESSION_CODE, message: `Session not found: ${params.sessionId}` });
     }
-    if (method === "session/new" && this.resumeFailedUnverified) {
+    if (method === "session/new" && this.evidence.resumeFailedUnverified) {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: "[paperclip-guard] refusing a fresh session: the resume failed without proof that the session is gone" });
     }
     // The engine has no business changing what the guard verified.
@@ -288,7 +295,7 @@ export class AcpWireGuard {
       return;
     }
     // Any other failure leaves the session's state unknown.
-    this.resumeFailedUnverified = true;
+    this.evidence.resumeFailedUnverified = true;
   }
 
   private async establish(message: Json, pending: Pending): Promise<void> {
@@ -296,7 +303,11 @@ export class AcpWireGuard {
     const sessionId = pending.method === "session/new" ? result?.sessionId : pending.params.sessionId;
     if (typeof sessionId !== "string" || !sessionId) return this.refuse(message.id, "Vibe returned no session id");
     const failure = await this.enforce(sessionId);
-    if (failure) return this.refuse(message.id, failure);
+    if (failure) {
+      // A resume the guard itself refused did not prove the session gone either.
+      if (pending.method !== "session/new") this.evidence.resumeFailedUnverified = true;
+      return this.refuse(message.id, failure);
+    }
     this.evidence.trustStatus = typeof record(record(result?._meta)?.workspace_trust)?.status === "string"
       ? String(record(record(result?._meta)?.workspace_trust)?.status)
       : null;

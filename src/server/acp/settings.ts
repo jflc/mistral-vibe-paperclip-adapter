@@ -27,7 +27,7 @@ export interface AcpSettings extends AcpSupport {
  * instead of running with a policy the prototype cannot show was applied.
  */
 export function checkAcpSupport(config: VibeAdapterConfig, raw: Record<string, unknown>): AcpSupport {
-  const acpCommand = asString(raw.acpCommand, "vibe-acp").trim();
+  const acpCommand = asString(raw.acpCommand, "vibe-acp").trim() || "vibe-acp";
   if (!ACP_COMMAND_PATTERN.test(acpCommand)) {
     throw new Error("acpCommand must be a command name or an absolute path without spaces or quotes");
   }

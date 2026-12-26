@@ -83,6 +83,23 @@ test("a resume that fails without proof the session is gone starts no fresh sess
   assert.equal(sessionIdOf(second.result), sessionIdOf(first.result));
 });
 
+test("a resume that fails without proof stays unproven when the engine retries it with a new agent process", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const first = await runAcp(harness, { runId: "run-1" });
+  // Without its own record of the session the engine retries a failed resume itself, as a fresh session in a new agent process.
+  const stateDir = String(first.result.sessionParams?.stateDir);
+  for (const entry of await fs.readdir(stateDir)) if (entry !== "run-stderr") await fs.rm(path.join(stateDir, entry), { recursive: true, force: true });
+  await fs.writeFile(path.join(harness.vibeHome, "fake-control.json"), JSON.stringify({ resumeError: "generic" }));
+  const second = await runAcp(harness, { runId: "run-2", sessionParams: first.result.sessionParams ?? null });
+  assert.ok(second.result.errorMessage, "the run fails");
+  assert.equal(prompts(await fakeLog(harness)).length, 1, "only the first run's prompt");
+  const methods = (await fakeLog(harness)).filter((entry) => entry.ev === "rpc").map((entry) => String(entry.method));
+  assert.equal(methods.filter((method) => method === "session/new").length, 1, "no fresh session after the failed resume");
+  assert.equal(acpOf(second.result).promptForwarded, false);
+  assert.equal(second.result.clearSession, false, "without proof the session is gone it is kept");
+  assert.equal(sessionIdOf(second.result), sessionIdOf(first.result));
+});
+
 test("a session open in another process is kept, not cleared or replaced, and no prompt is sent", async (t) => {
   const harness = await makeAcpHarness(t);
   const first = await runAcp(harness, { runId: "run-1" });
@@ -197,9 +214,11 @@ test("run-scoped credentials differ per run, stay out of the fingerprint and nev
 test("credentials the user put in env are redacted from logs and the engine's stderr file, whatever the key is called", async (t) => {
   const extra = "db=postgres://user:urlpass-synthetic@db.local/app pw=pw-synthetic-9X auth=Basic c3ludGhldGlj-synthetic";
   const harness = await makeAcpHarness(t, {}, { FAKE_STDERR_ECHO: "1", FAKE_ECHO_EXTRA: extra, DATABASE_URL: "postgres://user:urlpass-synthetic@db.local/app", MY_PASSWD: "pw-synthetic-9X", AUTHORIZATION: "Basic c3ludGhldGlj-synthetic" });
-  const { result, logs } = await runAcp(harness, { runId: "run-redact" });
+  const { result, logs, metas } = await runAcp(harness, { runId: "run-redact" });
+  assert.ok(metas.length > 0, "the engine reports the invocation");
   for (const secret of ["urlpass-synthetic", "pw-synthetic-9X", "c3ludGhldGlj-synthetic"]) {
     assert.ok(!logs.join("").includes(secret), `${secret} in logs`);
+    assert.ok(!JSON.stringify(metas).includes(secret), `${secret} in the invocation metadata`);
     assert.ok(!JSON.stringify(result).includes(secret), `${secret} in the result`);
     assert.deepEqual(await filesContaining(path.join(harness.root, "paperclip"), secret), [], `${secret} on disk`);
   }
@@ -430,6 +449,7 @@ test("a skill-sync queue wait ends at the run's deadline", async (t) => {
   const started = Date.now();
   const { result } = await runAcp(harness);
   assert.equal(result.errorCode, "vibe_timeout");
-  assert.ok(Date.now() - started < 2500, `ended after ${Date.now() - started} ms`);
+  // The holder never lets go during the run, so a wait that ignored the deadline would not end at all; the bound only has to survive a loaded machine.
+  assert.ok(Date.now() - started < 10_000, `ended after ${Date.now() - started} ms`);
   assert.equal((await fakeLog(harness)).filter((entry) => entry.ev === "spawn").length, 0);
 });

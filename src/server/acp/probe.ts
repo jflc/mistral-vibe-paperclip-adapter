@@ -10,7 +10,19 @@ type AcpProbe = { ok: true; result: Record<string, unknown> } | { ok: false; err
  * from an environment test. Bounded by `timeoutMs`; the agent's process group
  * is always stopped.
  */
-export async function probeAcpInitialize(command: string, cwd: string, env: Record<string, string>, timeoutMs = 15_000): Promise<AcpProbe> {
+/** How much of the agent's stderr is kept to be redacted, so a credential is whole when it is replaced. */
+const STDERR_KEPT = 64 * 1024;
+/** How much of the redacted stderr tail a failure report carries. */
+const STDERR_REPORTED = 300;
+
+export async function probeAcpInitialize(
+  command: string,
+  cwd: string,
+  env: Record<string, string>,
+  timeoutMs = 15_000,
+  /** Applied to the agent's stderr before it is cut for the report: a credential cut in half no longer matches. */
+  redact: (text: string) => string = (text) => text,
+): Promise<AcpProbe> {
   const child = spawn(command, [], { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
   // An agent that exits at once closes its stdin under the write below; without
   // a listener that EPIPE would be an uncaught exception in the host process.
@@ -24,10 +36,13 @@ export async function probeAcpInitialize(command: string, cwd: string, env: Reco
     };
     const timer = setTimeout(() => finish({ ok: false, error: `no initialize response within ${timeoutMs / 1000}s` }), timeoutMs);
     child.once("error", (error) => finish({ ok: false, error: error.message }));
-    child.once("exit", (code) => finish({ ok: false, error: `exited with code ${code} before answering initialize${stderr ? `: ${stderr.trim().slice(0, 300)}` : ""}` }));
+    child.once("exit", (code) => {
+      const detail = redact(stderr).slice(-1000).trim().slice(0, STDERR_REPORTED);
+      finish({ ok: false, error: `exited with code ${code} before answering initialize${detail ? `: ${detail}` : ""}` });
+    });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
-      stderr = (stderr + chunk).slice(-1000);
+      stderr = (stderr + chunk).slice(-STDERR_KEPT);
     });
     const lines = new LineSplitter((line) => {
       try {

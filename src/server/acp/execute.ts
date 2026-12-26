@@ -3,7 +3,7 @@ import path from "node:path";
 import { redactDiagnosticText, type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey, redactEnvForLogs } from "@paperclipai/adapter-utils/server-utils";
-import type { SpawnMeta } from "../cancellation.js";
+import { groupAlive, type SpawnMeta } from "../cancellation.js";
 import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
 import { parseAcpSessionParams } from "../session.js";
 import { syncSkillsForRun } from "../skills.js";
@@ -273,6 +273,11 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
           evidence,
           launchEnv: launch.env,
           onAgentSpawn: (pid) => agentGroups.add(pid),
+          // A group that is empty once its agent is gone has nothing to reap, and
+          // its id may be handed to an unrelated process before the attempt ends.
+          onAgentExit: (pid) => {
+            if (!groupAlive(pid)) agentGroups.delete(pid);
+          },
           redact,
           policy: {
             approvalMode: settings.approvalMode,
@@ -296,6 +301,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         runtime: { ...ctx.runtime, sessionParams: stored, sessionId: null },
         signal: deadline.signal,
         onLog: (stream, chunk) => ctx.onLog(stream, redact(chunk)),
+        // The engine masks env values by key name only; a URL password under any other name would reach the host's record of the invocation.
+        ...(ctx.onMeta ? { onMeta: (meta: Parameters<NonNullable<AdapterExecutionContext["onMeta"]>>[0]) => ctx.onMeta!(redactDeep(meta, redact)) } : {}),
         // The agent is started as the leader of its own process group, but the
         // engine reports no group; without it the host can only signal the pid.
         ...(ctx.onSpawn && process.platform !== "win32"

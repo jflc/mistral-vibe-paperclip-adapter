@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
-import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
+import { redactDiagnosticText, type AdapterEnvironmentCheck, type AdapterEnvironmentTestContext, type AdapterEnvironmentTestResult, type AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey, redactEnvForLogs } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
 import { checkDedicatedVibeHome, readConfig } from "./config.js";
 import { acpAgentVersion, checkInitializeResult } from "./acp/guard.js";
@@ -51,9 +51,13 @@ async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<t
     checks.push({ code: "acp_command", level: "error", message: error instanceof Error ? error.message : String(error), hint: "Install Mistral Vibe (it provides vibe-acp) or set acpCommand." });
     return checks;
   }
-  const probe = await probeAcpInitialize(support.acpCommand, config.cwd, env);
+  // The agent's own error text can echo its environment; the report must not carry the configured credentials.
+  const shown = redactEnvForLogs(config.env);
+  const secrets = Object.entries(config.env).filter(([key, value]) => shown[key] !== value && value.length >= 6).map(([, value]) => value);
+  const redact = (text: string) => redactDiagnosticText(secrets.reduce((acc, secret) => acc.split(secret).join("[redacted]"), text));
+  const probe = await probeAcpInitialize(support.acpCommand, config.cwd, env, undefined, redact);
   if (!probe.ok) {
-    checks.push({ code: "acp_initialize", level: "error", message: `${support.acpCommand} did not answer initialize: ${probe.error}` });
+    checks.push({ code: "acp_initialize", level: "error", message: `${support.acpCommand} did not answer initialize: ${redact(probe.error)}` });
     return checks;
   }
   const refusal = checkInitializeResult(probe.result, { isSupportedVersion: isSupportedVibeAcpVersion, requiresMcp: false });

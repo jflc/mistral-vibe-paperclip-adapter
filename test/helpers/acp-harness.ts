@@ -70,8 +70,9 @@ export interface RunOptions {
   onSpawn?: (pid: number, meta: { pid: number; processGroupId: number | null }) => void;
 }
 
-export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Promise<{ result: AdapterExecutionResult; logs: string[] }> {
+export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Promise<{ result: AdapterExecutionResult; logs: string[]; metas: unknown[] }> {
   const logs: string[] = [];
+  const metas: unknown[] = [];
   const ctx = {
     runId: options.runId ?? "run-1",
     agent: { id: "agent-1", companyId: "company-1", name: "Vibe", adapterType: type, adapterConfig: harness.config },
@@ -84,12 +85,12 @@ export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Pro
     onLog: async (_stream: string, chunk: string) => {
       logs.push(chunk);
     },
-    onMeta: async () => {},
+    onMeta: async (meta: unknown) => void metas.push(meta),
     onSpawn: async (spawned: { pid: number; processGroupId: number | null }) => options.onSpawn?.(spawned.pid, spawned),
     ...(options.mcpServers ? { runtimeMcp: { getServers: () => options.mcpServers! } } : {}),
   } as unknown as AdapterExecutionContext;
   const result = await executeAcp(ctx);
-  return { result, logs };
+  return { result, logs, metas };
 }
 
 export async function fakeLog(harness: AcpHarness): Promise<FakeLogEntry[]> {

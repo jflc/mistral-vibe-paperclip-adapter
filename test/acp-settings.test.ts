@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { readConfig } from "../src/server/config.js";
-import { ensurePrivateStateDir, readAcpSettings } from "../src/server/acp/settings.js";
+import { checkAcpSupport, ensurePrivateStateDir, readAcpSettings } from "../src/server/acp/settings.js";
 import { makeAcpHarness } from "./helpers/acp-harness.js";
 
 const scope = { companyId: "company-1", agentId: "agent-1" };
@@ -45,4 +45,11 @@ test("a state directory reached through a symbolic link is rejected", async (t) 
   await fs.rm(path.dirname(stateDir), { recursive: true });
   await fs.symlink(other, path.dirname(stateDir));
   await assert.rejects(ensurePrivateStateDir(stateDir), /symbolic link/);
+});
+
+test("a blank acpCommand falls back to vibe-acp, as a blank command does for the CLI", () => {
+  const config = readConfig({ cwd: "/workspace", vibeHome: "/home/vibe" }, null);
+  assert.equal(checkAcpSupport(config, {}).acpCommand, "vibe-acp");
+  assert.equal(checkAcpSupport(config, { acpCommand: "   " }).acpCommand, "vibe-acp");
+  assert.throws(() => checkAcpSupport(config, { acpCommand: "vibe acp" }), /acpCommand must be/);
 });

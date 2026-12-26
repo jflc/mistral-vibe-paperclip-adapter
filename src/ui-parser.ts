@@ -4,8 +4,8 @@ import type { TranscriptEntry } from "@paperclipai/adapter-utils";
 // A copy of `@paperclipai/adapter-utils/acpx-engine/ui` (MIT): this file is
 // served to the browser as the single file `dist/ui-parser.js`, and `tsc` does
 // not bundle, so any import would be left for the browser to resolve. It lives
-// here so that file stays self-contained. test/acp-contract.test.ts compares it with the package on every
-// event type, so drift fails the build.
+// here so that file stays self-contained. test/acp-contract.test.ts compares it
+// with the package on every event type, so drift fails the build.
 
 function parseJson(line: string): Record<string, unknown> | null {
   try {
@@ -71,13 +71,13 @@ export function parseAcpxStdoutLine(line: string, ts: string): TranscriptEntry[]
     const permissionMode = asString(parsed.permissionMode);
     const tail = [mode, permissionMode].filter(Boolean).join(" / ");
     return [{
-        kind: "init",
-        ts,
-        model: tail ? `${agent} (${tail})` : agent,
-        sessionId: asString(parsed.acpSessionId) ||
-          asString(parsed.sessionId) ||
-          asString(parsed.runtimeSessionName),
-      }];
+      kind: "init",
+      ts,
+      model: tail ? `${agent} (${tail})` : agent,
+      sessionId: asString(parsed.acpSessionId) ||
+        asString(parsed.sessionId) ||
+        asString(parsed.runtimeSessionName),
+    }];
   }
   if (type === "acpx.text_delta") {
     const text = asString(parsed.text);
@@ -85,11 +85,11 @@ export function parseAcpxStdoutLine(line: string, ts: string): TranscriptEntry[]
       return [];
     const channel = asString(parsed.channel) || asString(parsed.stream);
     return [{
-        kind: channel === "thought" || channel === "thinking" ? "thinking" : "assistant",
-        ts,
-        text,
-        delta: true,
-      }];
+      kind: channel === "thought" || channel === "thinking" ? "thinking" : "assistant",
+      ts,
+      text,
+      delta: true,
+    }];
   }
   if (type === "acpx.tool_call") {
     const status = asString(parsed.status);
@@ -133,36 +133,44 @@ export function parseAcpxStdoutLine(line: string, ts: string): TranscriptEntry[]
   }
   if (type === "acpx.tool_result") {
     return [{
-        kind: "tool_result",
-        ts,
-        toolUseId: pickToolUseId(parsed) || asString(parsed.name, "acp_tool"),
-        toolName: asString(parsed.name) || undefined,
-        content: stringify(parsed.content ?? parsed.output ?? parsed.error),
-        isError: parsed.isError === true || parsed.error !== undefined,
-      }];
+      kind: "tool_result",
+      ts,
+      toolUseId: pickToolUseId(parsed) || asString(parsed.name, "acp_tool"),
+      toolName: asString(parsed.name) || undefined,
+      content: stringify(parsed.content ?? parsed.output ?? parsed.error),
+      isError: parsed.isError === true || parsed.error !== undefined,
+    }];
   }
   if (type === "acpx.safety_notice") {
-    return [{ kind: "provider_activity", ts, family: "safety", eventType: asString(parsed.eventType),
-        status: "informational", title: asString(parsed.title), summary: asString(parsed.summary), payload: {} }];
+    return [{
+      kind: "provider_activity",
+      ts,
+      family: "safety",
+      eventType: asString(parsed.eventType),
+      status: "informational",
+      title: asString(parsed.title),
+      summary: asString(parsed.summary),
+      payload: {},
+    }];
   }
   if (type === "acpx.status") {
     return [{ kind: "system", ts, text: statusText(parsed) }];
   }
   if (type === "acpx.result") {
     return [{
-        kind: "result",
-        ts,
-        text: asString(parsed.summary, asString(parsed.stopReason, asString(parsed.text))),
-        inputTokens: asNumber(parsed.inputTokens),
-        outputTokens: asNumber(parsed.outputTokens),
-        cachedTokens: asNumber(parsed.cachedTokens),
-        costUsd: asNumber(parsed.costUsd),
-        subtype: asString(parsed.subtype, asString(parsed.stopReason, "acpx.result")),
-        isError: parsed.isError === true,
-        errors: Array.isArray(parsed.errors)
-          ? parsed.errors.map((error: unknown) => stringify(error)).filter(Boolean)
-          : [],
-      }];
+      kind: "result",
+      ts,
+      text: asString(parsed.summary, asString(parsed.stopReason, asString(parsed.text))),
+      inputTokens: asNumber(parsed.inputTokens),
+      outputTokens: asNumber(parsed.outputTokens),
+      cachedTokens: asNumber(parsed.cachedTokens),
+      costUsd: asNumber(parsed.costUsd),
+      subtype: asString(parsed.subtype, asString(parsed.stopReason, "acpx.result")),
+      isError: parsed.isError === true,
+      errors: Array.isArray(parsed.errors)
+        ? parsed.errors.map((error: unknown) => stringify(error)).filter(Boolean)
+        : [],
+    }];
   }
   if (type === "acpx.error") {
     return [{ kind: "stderr", ts, text: asString(parsed.message, line) }];

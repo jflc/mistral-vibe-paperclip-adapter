@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { PassThrough } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
-import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
+import type { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import { assertNoHostAcpxAuthEnvironment, stockAcpRuntimeOptions } from "@paperclipai/adapter-utils/acpx-engine/stock-runtime-options";
 import { interpose, type AcpEvidence, type GuardPolicy } from "./guard.js";
 
@@ -49,6 +49,8 @@ export interface GuardedLaunch {
   launchEnv: Record<string, string>;
   /** Called with the pid of every agent process, which leads its own process group. */
   onAgentSpawn: (pid: number) => void;
+  /** Called when that agent process has exited, while its group may still hold what its tools left behind. */
+  onAgentExit?: (pid: number) => void;
   /**
    * Removes this run's credentials from text. The agent's stderr passes through
    * it before anything else sees it. `longest` is the length of the longest
@@ -123,7 +125,11 @@ export function guardedRuntimeFactory(createAcpRuntime: CreateAcpRuntime, launch
         env: { ...input.options?.env, ...launch.launchEnv },
         detached: process.platform !== "win32",
       });
-      if (child.pid !== undefined) launch.onAgentSpawn(child.pid);
+      if (child.pid !== undefined) {
+        const pid = child.pid;
+        launch.onAgentSpawn(pid);
+        child.once("exit", () => launch.onAgentExit?.(pid));
+      }
       redactChildStderr(child, launch.redact);
       interpose(child, launch.policy, launch.evidence);
       return child;

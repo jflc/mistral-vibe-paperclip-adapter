@@ -184,6 +184,19 @@ test("the environment test checks ACP readiness with no model request", async (t
   assert.ok(unknown.checks.some((check) => check.code === "billing_identity" && /unknown/.test(check.message)));
 });
 
+test("the environment test keeps configured credentials out of an agent's startup error", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const script = path.join(harness.root, "crashing-vibe-acp");
+  // The key sits across character 300 of the tail the report keeps (the last 1,000 characters, cut after 300).
+  await fs.writeFile(script, `#!/bin/sh\n{ printf '%05000d' 0 | tr 0 a; printf '%s' "$MISTRAL_API_KEY"; printf '%0689d' 0 | tr 0 c; } >&2\nexit 3\n`, { mode: 0o755 });
+  const result = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: { ...harness.config, acpCommand: script } } as never);
+  const check = result.checks.find((entry) => entry.code === "acp_initialize");
+  assert.equal(check?.level, "error");
+  assert.match(String(check?.message), /exited with code 3/);
+  assert.doesNotMatch(String(check?.message), /synthetic|mistral-key|-key/, "no part of the credential, whole or cut");
+  assert.match(String(check?.message), /exited with code 3 before answering initialize: a{100}/, "the report still carries the agent's output");
+});
+
 test("the environment test finds the agent command through the PATH the agent is configured with", async (t) => {
   const harness = await makeAcpHarness(t);
   const bin = path.join(harness.root, "bin");
