@@ -38,7 +38,7 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@paperclipai/adapter-utils": "2026.1214.0"
+    "@paperclipai/adapter-utils": "2026.1221.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
