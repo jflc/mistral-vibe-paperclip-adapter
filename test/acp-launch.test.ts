@@ -2,15 +2,15 @@ import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { redactor } from "../src/server/acp/execute.js";
+import { redactor, type Redactor } from "../src/server/acp/redact.js";
 import { createEvidence } from "../src/server/acp/guard.js";
 import { guardedRuntimeFactory, redactChildStderr, STDERR_PARTIAL_LIMIT } from "../src/server/acp/launch.js";
 
 const SECRET = "SECRET-TOKEN-0123456789";
-const redact = (text: string) => text.split(SECRET).join("[redacted]");
+const redact = redactor([SECRET]);
 
 /** A child whose stderr is redacted, the raw pipe to write to, and what a reader of the redacted pipe gets. */
-function redactedStderr(redactText: (text: string) => string = redact) {
+function redactedStderr(redactText: Redactor = redact) {
   const source = new PassThrough();
   const child = { stderr: source } as unknown as ChildProcess;
   redactChildStderr(child, redactText);
@@ -70,7 +70,7 @@ test("a launched agent reports its spawn and its exit, so a group that is alread
       launchEnv: {},
       onAgentSpawn: (pid) => seen.push(`spawn ${pid}`),
       onAgentExit: (pid) => seen.push(`exit ${pid}`),
-      redact: (text) => text,
+      redact: redactor([]),
     },
   );
   createRuntime({} as never);

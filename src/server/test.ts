@@ -1,11 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { redactDiagnosticText, type AdapterEnvironmentCheck, type AdapterEnvironmentTestContext, type AdapterEnvironmentTestResult, type AdapterExecutionContext } from "@paperclipai/adapter-utils";
-import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey, redactEnvForLogs } from "@paperclipai/adapter-utils/server-utils";
+import { type AdapterEnvironmentCheck, type AdapterEnvironmentTestContext, type AdapterEnvironmentTestResult, type AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
 import { checkDedicatedVibeHome, readConfig } from "./config.js";
 import { acpAgentVersion, checkInitializeResult } from "./acp/guard.js";
 import { probeAcpInitialize } from "./acp/probe.js";
+import { redactor, secretValues } from "./acp/redact.js";
 import { checkAcpSupport, isSupportedVibeAcpVersion } from "./acp/settings.js";
 import { buildEnvironment, probeVibe, requiredVibeFlags } from "./runtime.js";
 import { unsupportedExecutionTargetMessage } from "./target.js";
@@ -52,9 +53,7 @@ async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<t
     return checks;
   }
   // The agent's own error text can echo its environment; the report must not carry the configured credentials.
-  const shown = redactEnvForLogs(config.env);
-  const secrets = Object.entries(config.env).filter(([key, value]) => shown[key] !== value && value.length >= 6).map(([, value]) => value);
-  const redact = (text: string) => redactDiagnosticText(secrets.reduce((acc, secret) => acc.split(secret).join("[redacted]"), text));
+  const redact = redactor(secretValues(undefined, config));
   const probe = await probeAcpInitialize(support.acpCommand, config.cwd, env, undefined, redact);
   if (!probe.ok) {
     checks.push({ code: "acp_initialize", level: "error", message: `${support.acpCommand} did not answer initialize: ${redact(probe.error)}` });

@@ -4,24 +4,24 @@ import { reapProcessGroups } from "./reap.js";
 
 type AcpProbe = { ok: true; result: Record<string, unknown> } | { ok: false; error: string };
 
+/** How much of the agent's stderr is kept to be redacted, so a credential is whole when it is replaced. */
+const STDERR_KEPT = 64 * 1024;
+/** How much of the redacted stderr tail a failure report carries. */
+const STDERR_REPORTED = 300;
+
 /**
  * Readiness probe: starts the agent, sends `initialize` and stops it. No model
  * request, no session and no credential is involved, so it is safe to run
  * from an environment test. Bounded by `timeoutMs`; the agent's process group
  * is always stopped.
  */
-/** How much of the agent's stderr is kept to be redacted, so a credential is whole when it is replaced. */
-const STDERR_KEPT = 64 * 1024;
-/** How much of the redacted stderr tail a failure report carries. */
-const STDERR_REPORTED = 300;
-
 export async function probeAcpInitialize(
   command: string,
   cwd: string,
   env: Record<string, string>,
   timeoutMs = 15_000,
   /** Applied to the agent's stderr before it is cut for the report: a credential cut in half no longer matches. */
-  redact: (text: string) => string = (text) => text,
+  redact: (text: string) => string,
 ): Promise<AcpProbe> {
   const child = spawn(command, [], { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
   // An agent that exits at once closes its stdin under the write below; without

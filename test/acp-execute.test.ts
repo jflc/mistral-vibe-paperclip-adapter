@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { redactor } from "../src/server/acp/execute.js";
+import { redactor } from "../src/server/acp/redact.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
 import { fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
 

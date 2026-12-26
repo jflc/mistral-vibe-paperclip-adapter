@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 import type { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import { assertNoHostAcpxAuthEnvironment, stockAcpRuntimeOptions } from "@paperclipai/adapter-utils/acpx-engine/stock-runtime-options";
+import type { Redactor } from "./redact.js";
 import { interpose, type AcpEvidence, type GuardPolicy } from "./guard.js";
 
 type EngineOptions = NonNullable<Parameters<typeof createAcpxEngineExecutor>[0]>;
@@ -51,12 +52,8 @@ export interface GuardedLaunch {
   onAgentSpawn: (pid: number) => void;
   /** Called when that agent process has exited, while its group may still hold what its tools left behind. */
   onAgentExit?: (pid: number) => void;
-  /**
-   * Removes this run's credentials from text. The agent's stderr passes through
-   * it before anything else sees it. `longest` is the length of the longest
-   * credential it knows, which bounds what the stream must hold back.
-   */
-  redact: ((text: string) => string) & { longest?: number };
+  /** This run's credentials are removed by it; the agent's stderr passes through it before anything else sees it. */
+  redact: Redactor;
 }
 
 /** Longest stretch of an unterminated stderr line held back, so a line with no newline cannot grow without bound. */
@@ -75,7 +72,7 @@ export function redactChildStderr(child: ReturnType<typeof spawn>, redact: Guard
   if (!source) return;
   // A credential that a later chunk completes starts within its own length of
   // the end of what is held, so that much stays unwritten.
-  const keepLength = Math.max(STDERR_TAIL_KEEP, redact.longest ?? 0);
+  const keepLength = Math.max(STDERR_TAIL_KEEP, redact.longest);
   const limit = Math.max(STDERR_PARTIAL_LIMIT, keepLength * 2);
   const clean = new PassThrough();
   const decoder = new StringDecoder("utf8");

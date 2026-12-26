@@ -295,7 +295,12 @@ export class AcpWireGuard {
       return;
     }
     // Any other failure leaves the session's state unknown.
-    this.evidence.resumeFailedUnverified = true;
+    this.markResumeUnverified(pending);
+  }
+
+  /** A failed resume or load that did not prove the session gone: no fresh session may replace it. */
+  private markResumeUnverified(pending: Pending): void {
+    if (pending.method !== "session/new") this.evidence.resumeFailedUnverified = true;
   }
 
   private async establish(message: Json, pending: Pending): Promise<void> {
@@ -305,12 +310,11 @@ export class AcpWireGuard {
     const failure = await this.enforce(sessionId);
     if (failure) {
       // A resume the guard itself refused did not prove the session gone either.
-      if (pending.method !== "session/new") this.evidence.resumeFailedUnverified = true;
+      this.markResumeUnverified(pending);
       return this.refuse(message.id, failure);
     }
-    this.evidence.trustStatus = typeof record(record(result?._meta)?.workspace_trust)?.status === "string"
-      ? String(record(record(result?._meta)?.workspace_trust)?.status)
-      : null;
+    const trust = record(record(result?._meta)?.workspace_trust)?.status;
+    this.evidence.trustStatus = typeof trust === "string" ? trust : null;
     this.evidence.verifiedSessionId = sessionId;
     this.verified.add(sessionId);
     this.toClient(JSON.stringify(message));

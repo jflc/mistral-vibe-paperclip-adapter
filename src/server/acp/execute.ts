@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { redactDiagnosticText, type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
-import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey, redactEnvForLogs } from "@paperclipai/adapter-utils/server-utils";
+import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
 import { groupAlive, type SpawnMeta } from "../cancellation.js";
 import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
 import { parseAcpSessionParams } from "../session.js";
@@ -12,6 +12,7 @@ import { createEvidence, type AcpEvidence } from "./guard.js";
 import { guardedRuntimeFactory, loadCreateAcpRuntime } from "./launch.js";
 import { buildVibeLaunchEnv } from "./launch-env.js";
 import { ensurePrivateStateDir, isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
+import { redactDeep, redactor, secretValues } from "./redact.js";
 import { mapAcpResult } from "./result.js";
 import { reapProcessGroups, type ReapReport } from "./reap.js";
 
@@ -46,36 +47,6 @@ function startDeadline(parent: AbortSignal | undefined, timeoutSec: number) {
 }
 
 /**
- * Credentials this run holds besides the MCP tokens: the Paperclip run token
- * and the env values the CLI engine's own log redaction treats as secret.
- */
-function secretValues(ctx: AdapterExecutionContext, config: VibeAdapterConfig): string[] {
-  const shown = redactEnvForLogs(config.env);
-  const configured = Object.entries(config.env).filter(([key, value]) => shown[key] !== value).map(([, value]) => value);
-  return [...(ctx.authToken ? [ctx.authToken] : []), ...configured, ...Object.values(config.env).flatMap(urlPassword)];
-}
-
-/** The password inside `scheme://user:password@host`, which no key name gives away. */
-function urlPassword(value: string): string[] {
-  try {
-    const password = decodeURIComponent(new URL(value).password);
-    return password ? [password] : [];
-  } catch {
-    return [];
-  }
-}
-
-/** Redacts every string anywhere in a value, nested diagnostics included. */
-function redactDeep<T>(value: T, redact: (text: string) => string): T {
-  if (typeof value === "string") return redact(value) as T;
-  if (Array.isArray(value)) return value.map((entry) => redactDeep(entry, redact)) as T;
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactDeep(entry, redact)])) as T;
-  }
-  return value;
-}
-
-/**
  * The session identity the host stores and hands back on the next run. It is
  * ids, paths and hashes, never credentials, and it must come back unchanged:
  * redacting a path or id that happens to contain a secret-looking value (a URL
@@ -88,29 +59,6 @@ function redactResult(result: AdapterExecutionResult, redact: (text: string) => 
   return Object.fromEntries(
     Object.entries(result).map(([key, value]) => [key, SESSION_IDENTITY_FIELDS.has(key) ? value : redactDeep(value, redact)]),
   ) as unknown as AdapterExecutionResult;
-}
-
-/**
- * The forms a secret takes in output: as it is, JSON-escaped (log lines are
- * JSON, so a value with a quote, backslash or newline appears escaped), and
- * for a multi-line value such as a key, each line on its own (output is
- * redacted line by line, so the whole value never appears in one piece).
- */
-function secretForms(secret: string): string[] {
-  const lines = secret.split(/\r?\n/).map((line) => line.trim());
-  return [secret, JSON.stringify(secret).slice(1, -1), ...(lines.length > 1 ? lines : [])];
-}
-
-/**
- * Exact secret values first, longest first so a secret that contains another
- * is replaced whole, then the shared pattern redaction (URL passwords, bearer
- * tokens, `key=value`).
- */
-export function redactor(secrets: readonly string[]) {
-  const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= 6).sort((a, b) => b.length - a.length);
-  const redact = (text: string) => redactDiagnosticText(values.reduce((acc, value) => acc.split(value).join("[redacted]"), text));
-  // A stream that holds text back needs to know how much of a credential can still be pending.
-  return Object.assign(redact, { longest: values[0]?.length ?? 0 });
 }
 
 /** The engine writes the agent's stderr below its state dir; keep run tokens out of it. */
@@ -242,7 +190,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
       disabledTools: config.disabledTools,
       mcpServers,
     });
-    const redact = redactor([...launch.secrets, ...secretValues(ctx, config)]);
+    const redact = redactor([...launch.secrets, ...secretValues(ctx.authToken, config)]);
     redaction.redact = redact;
     const createAcpRuntime = await loadCreateAcpRuntime();
     const hasMcp = mcpServers.length > 0;
@@ -295,6 +243,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
           return { ...MISTRAL_BILLING, billingType: typeof key === "string" && key.trim() ? "metered_api" : "unknown" };
         },
       });
+      const onMeta = ctx.onMeta;
       const engineCtx: AdapterExecutionContext = {
         ...base,
         config: engineConfig(config, settings),
@@ -302,7 +251,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         signal: deadline.signal,
         onLog: (stream, chunk) => ctx.onLog(stream, redact(chunk)),
         // The engine masks env values by key name only; a URL password under any other name would reach the host's record of the invocation.
-        ...(ctx.onMeta ? { onMeta: (meta: Parameters<NonNullable<AdapterExecutionContext["onMeta"]>>[0]) => ctx.onMeta!(redactDeep(meta, redact)) } : {}),
+        ...(onMeta ? { onMeta: (meta: Parameters<typeof onMeta>[0]) => onMeta(redactDeep(meta, redact)) } : {}),
         // The agent is started as the leader of its own process group, but the
         // engine reports no group; without it the host can only signal the pid.
         ...(ctx.onSpawn && process.platform !== "win32"
