@@ -137,7 +137,9 @@ export function redactor(secrets: readonly string[]): Redactor {
       }, text);
       return sheltered.reduce((acc, value, index) => acc.split(marker(index)).join(value), swapped);
     };
-  const unmark = (text: string) => marked.reduce((acc, value) => acc.split(tailMarker(value) + tails.get(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), text);
+  const unmark = marked.length === 0
+    ? (text: string) => text
+    : (text: string) => (text.includes("\u0001") ? marked.reduce((acc, value) => acc.split(tailMarker(value) + tails.get(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), text) : text);
   const after = replace(values.filter((value) => keywords.has(value) && !tails.has(value)));
   const redact = (text: string) => unmark(after(redactDiagnosticText(before(text))));
   const pending = (text: string) => {
@@ -161,7 +163,8 @@ const MAX_EXTRA_HOLD = 4096;
 
 /**
  * The least that stays unwritten at the end of a stream of model output, whatever credentials are known: a token that
- * only the shared patterns recognize (a GitHub token, a `Bearer` value) is not recognized until all of it has arrived,
+ * only the shared patterns recognize (a GitHub token, the value of an `Authorization: Bearer` header; a bare `Bearer`
+ * value is not recognized at all) is not recognized until all of it has arrived,
  * so a piece that ends inside one would be written whole. Without this, a run that holds no known credential at all
  * (no run token, no secret environment) would hold nothing back.
  */

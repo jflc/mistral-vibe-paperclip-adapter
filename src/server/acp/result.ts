@@ -1,3 +1,4 @@
+import { asRecord } from "../parse.js";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import type { VibeAdapterConfig } from "../config.js";
 import type { AcpEvidence } from "./guard.js";
@@ -144,7 +145,10 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
     ...engineJson,
     // The engine ran without a timer of its own (the adapter's deadline bounds the run) and says "unlimited".
     ...(engineJson.adapterExecutionTimeout !== undefined ? { adapterExecutionTimeout: { timeoutSec: config.timeoutSec, source: "configured" } } : {}),
-    ...(executionCancellation !== undefined && input.hostCancelled && input.reaped.survivors === 0 ? { executionCancellation } : {}),
+    // The leftovers were stopped after the engine settled its own stop, so a SIGKILL they needed is part of how this stop ended.
+    ...(executionCancellation !== undefined && input.hostCancelled && input.reaped.survivors === 0
+      ? { executionCancellation: input.reaped.forced > 0 ? { ...asRecord(executionCancellation), forced: true } : executionCancellation }
+      : {}),
     acp: {
       agentVersion: evidence.agentVersion,
       verifiedSession: evidence.verifiedSessionId !== null,

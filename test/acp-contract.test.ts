@@ -201,6 +201,17 @@ test("the environment test keeps configured credentials out of an agent's startu
   assert.match(String(check?.message), /exited with code 3 before answering initialize: .*c{100}$/, "the report carries the end of the agent's output");
 });
 
+test("the environment test reports a throwaway home it cannot create instead of throwing", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const { vibeHome: _explicit, ...withoutHome } = harness.config;
+  t.mock.method(fs, "mkdtemp", async () => {
+    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  });
+  const result = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: withoutHome } as never);
+  assert.equal(result.status, "fail");
+  assert.ok(result.checks.some((check) => check.code === "acp_initialize" && check.level === "error" && /no space left/.test(check.message)), JSON.stringify(result.checks));
+});
+
 test("the environment test finds the agent command through the PATH the agent is configured with", async (t) => {
   const harness = await makeAcpHarness(t);
   const bin = path.join(harness.root, "bin");

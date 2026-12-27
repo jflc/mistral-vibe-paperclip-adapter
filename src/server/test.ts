@@ -9,6 +9,7 @@ import { acpAgentVersion, checkInitializeResult } from "./acp/guard.js";
 import { probeAcpInitialize } from "./acp/probe.js";
 import { redactor, secretValues } from "./acp/redact.js";
 import { checkAcpSupport, isSupportedVibeAcpVersion } from "./acp/settings.js";
+import { errorMessage } from "./skill-state.js";
 import { buildEnvironment, probeVibe, requiredVibeFlags } from "./runtime.js";
 import { unsupportedExecutionTargetMessage } from "./target.js";
 
@@ -50,7 +51,14 @@ async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<t
   // must not create a home: with no agent known there is none to resolve (and the host's own `~/.vibe` is no one's to use),
   // a dedicated home that does not exist yet is created, private, by the first run, and a home the operator named that is
   // not there yet is theirs to create. The probe gets a throwaway one then.
-  const probeHome = config.vibeHome && (await pathExists(config.vibeHome)) ? null : await fs.mkdtemp(path.join(os.tmpdir(), "vibe-acp-probe-"));
+  let probeHome: string | null;
+  try {
+    probeHome = config.vibeHome && (await pathExists(config.vibeHome)) ? null : await fs.mkdtemp(path.join(os.tmpdir(), "vibe-acp-probe-"));
+  } catch (error) {
+    // A full or read-only temporary directory is a finding of the test, not a failure of the test itself.
+    checks.push({ code: "acp_initialize", level: "error", message: `Cannot create a throwaway Vibe home for the probe in ${os.tmpdir()}: ${errorMessage(error)}` });
+    return checks;
+  }
   env.VIBE_HOME = probeHome ?? config.vibeHome;
   try {
     return await probeAcp(checks, config, support, env);

@@ -85,6 +85,14 @@ test("a stop is acknowledged only when nothing the agent started is left running
   assert.equal(leftover.errorCode, "cancelled");
 });
 
+test("a stop that needed a SIGKILL for what the agent left behind says it was forced", () => {
+  const cancelled: AdapterExecutionResult = { exitCode: null, signal: null, timedOut: false, errorCode: "cancelled", resultJson: { executionCancellation: { state: "acknowledged", forced: false } } };
+  const out = mapAcpResult(cancelled, input({ hostCancelled: true, reaped: { found: 1, forced: 1, survivors: 0 } }));
+  assert.deepEqual((out.resultJson as { executionCancellation?: unknown }).executionCancellation, { state: "acknowledged", forced: true });
+  const graceful = mapAcpResult(cancelled, input({ hostCancelled: true, reaped: { found: 1, forced: 0, survivors: 0 } }));
+  assert.deepEqual((graceful.resultJson as { executionCancellation?: unknown }).executionCancellation, { state: "acknowledged", forced: false });
+});
+
 test("a run the deadline stopped does not claim an operator's cancel was acknowledged", () => {
   // The engine sees the deadline as a cancel and acknowledges it; nobody asked for one.
   const engineView: AdapterExecutionResult = { exitCode: 1, signal: null, timedOut: false, errorCode: "cancelled", resultJson: { executionCancellation: { state: "acknowledged", forced: true } } };

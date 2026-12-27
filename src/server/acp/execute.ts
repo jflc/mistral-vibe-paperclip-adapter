@@ -6,6 +6,7 @@ import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey } from "@paperclipai/a
 import { type } from "../../metadata.js";
 import { groupAlive, type SpawnMeta } from "../cancellation.js";
 import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
+import { asRecord } from "../parse.js";
 import { parseAcpSessionParams, parseSessionParams } from "../session.js";
 import { syncSkillsForRun } from "../skills.js";
 import { UnsupportedExecutionTargetError, unsupportedExecutionTargetMessage } from "../target.js";
@@ -61,12 +62,22 @@ const SESSION_IDENTITY_FIELDS = new Set<string>(["sessionParams", "sessionId", "
  * `mistral` against the provider `mistral`) would rewrite the value the host
  * reads.
  */
-const CONTROL_FIELDS = new Set<string>(["errorCode", "errorFamily", "provider", "biller", "billingType", "usageBasis", "retryNotBefore"]);
+const CONTROL_FIELDS = new Set<string>(["errorCode", "errorFamily", "provider", "biller", "billingType", "usageBasis", "retryNotBefore", "executionRecovery", "signal", "model"]);
+
+/** Redacts the strings of `resultJson`, except the stop acknowledgement (its state and time are read by the host, never free text). */
+function redactResultJson(value: unknown, redact: (text: string) => string): unknown {
+  const record = asRecord(value);
+  if (record === null || !("executionCancellation" in record)) return redactDeep(value, redact);
+  return { ...redactDeep(record, redact), executionCancellation: record.executionCancellation };
+}
 
 /** Redacts every string in a result except the session identity and the fields the host switches on. */
 function redactResult(result: AdapterExecutionResult, redact: (text: string) => string): AdapterExecutionResult {
   return Object.fromEntries(
-    Object.entries(result).map(([key, value]) => [key, SESSION_IDENTITY_FIELDS.has(key) || CONTROL_FIELDS.has(key) ? value : redactDeep(value, redact)]),
+    Object.entries(result).map(([key, value]) => [
+      key,
+      SESSION_IDENTITY_FIELDS.has(key) || CONTROL_FIELDS.has(key) ? value : key === "resultJson" ? redactResultJson(value, redact) : redactDeep(value, redact),
+    ]),
   ) as unknown as AdapterExecutionResult;
 }
 

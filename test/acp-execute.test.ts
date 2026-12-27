@@ -858,6 +858,20 @@ test("a short secret that is also a word in a log line's type or in the result's
   assert.equal(result.biller, "mistral");
 });
 
+test("a secret that is also a word in the stop acknowledgement or the model name does not rewrite what the host reads", { skip: process.platform === "win32" }, async (t) => {
+  const harness = await makeAcpHarness(t, { graceSec: 2, model: "mistral-large" }, { API_TOKEN: "mistral", STATE_TOKEN: "acknowledged" });
+  const controller = new AbortController();
+  const waiting = runAcp(harness, { runId: "run-1", marker: "HANG", signal: controller.signal });
+  for (let i = 0; i < 100 && prompts(await fakeLog(harness)).length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+  controller.abort();
+  const { result } = await waiting;
+  assert.equal(result.errorCode, "cancelled");
+  const acknowledgement = (result.resultJson as { executionCancellation?: { state?: string; acknowledgedAt?: string } }).executionCancellation;
+  assert.equal(acknowledgement?.state, "acknowledged");
+  assert.ok(!Number.isNaN(Date.parse(String(acknowledgement?.acknowledgedAt))), "the acknowledgement time is still a time");
+  assert.equal(result.model, "mistral-large");
+});
+
 test("a pattern-recognized token is not split by a pending credential prefix when a tool call releases held text", async () => {
   const known = "ijklmnopqrstuvwxyz0123456789secretLongCredential12345678901234567890123456789";
   const token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
