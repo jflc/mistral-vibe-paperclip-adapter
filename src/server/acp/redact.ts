@@ -103,6 +103,12 @@ function masksFollowing(word: string): boolean {
   );
 }
 
+/**
+ * Stands in for a credential whose last word is a keyword. It is made of word characters, so the patterns see a flag
+ * (`--<marker>credentials value`) and a `key=value` name as they would see the credential, which a control character would break.
+ */
+const TAIL_MARK = "zqmarkzq";
+
 /** Keywords the patterns know are short; a longer tail is not searched for, so the search stays cheap for a long credential. */
 const MIN_TAIL_LENGTH = 3;
 const MAX_TAIL_LENGTH = 24;
@@ -114,7 +120,7 @@ const MAX_TAIL_LENGTH = 24;
 function keywordTail(value: string): string | undefined {
   for (let length = MIN_TAIL_LENGTH; length < value.length && length <= MAX_TAIL_LENGTH; length += 1) {
     const tail = value.slice(value.length - length);
-    if (masksFollowing(`\u0001${tail}`)) return tail;
+    if (masksFollowing(`${TAIL_MARK}0${TAIL_MARK}${tail}`)) return tail;
   }
   return undefined;
 }
@@ -145,7 +151,7 @@ export function redactor(secrets: readonly string[]): Redactor {
   const marked = [...tails.keys()];
   const steps = values.filter((value) => !keywords.has(value) || sheltered.includes(value) || tails.has(value));
   const marker = (index: number) => `\u0000${index}\u0000`;
-  const tailMarker = (value: string) => `\u0001${marked.indexOf(value)}\u0001`;
+  const tailMarker = (value: string) => `${TAIL_MARK}${marked.indexOf(value)}${TAIL_MARK}`;
   const before = sheltered.length === 0 && marked.length === 0
     ? replace(plain)
     : (text: string) => {
@@ -158,7 +164,7 @@ export function redactor(secrets: readonly string[]): Redactor {
     };
   const unmark = marked.length === 0
     ? (text: string) => text
-    : (text: string) => (text.includes("\u0001") ? marked.reduce((acc, value) => acc.split(tailMarker(value) + tails.get(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), text) : text);
+    : (text: string) => (text.includes(TAIL_MARK) ? marked.reduce((acc, value) => acc.split(tailMarker(value) + tails.get(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), text) : text);
   const after = replace(values.filter((value) => keywords.has(value) && !tails.has(value)));
   const redact = (text: string) => unmark(after(redactDiagnosticText(before(text))));
   const pending = (text: string) => {

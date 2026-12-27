@@ -1008,11 +1008,11 @@ test("a vendor-shaped credential that ends in a keyword is replaced whole, at ev
   for (const word of ["token", "secret", "password", "Token", "credentials", "api_key", "apikey", "passwd"]) {
     const secret = `ghp_abcdefghijklmnop-privateSuffix-${word}`;
     const redact = redactor(secretValues([], { env: { API_TOKEN: secret } }));
-    for (const text of [secret, `x ${secret}=followingValue1234567`, `${secret}: followingValue1234567`]) {
+    for (const text of [secret, `x ${secret}=followingValue1234567`, `${secret}: followingValue1234567`, `--${secret} followingValue1234567`, `mysql --${secret}=followingValue1234567`]) {
       const out = redact(text);
       assert.ok(!out.includes("privateSuffix") && !out.includes("abcdefghijklmnop"), `${word}: ${out}`);
     }
-    assert.ok(!redact(`x ${secret}=followingValue1234567`).includes("followingValue1234567"));
+    for (const form of [`x ${secret}=followingValue1234567`, `--${secret} followingValue1234567`, `--${secret}=followingValue1234567`]) assert.ok(!redact(form).includes("followingValue1234567"), `${word}: ${redact(form)}`);
     const line = redactLine(JSON.stringify({ type: "acpx.tool_call", input: secret }), redact);
     assert.ok(!line.includes("privateSuffix") && !line.includes("abcdefghijklmnop"), line);
     for (let at = 1; at < secret.length; at += 1) {
