@@ -103,3 +103,14 @@ test("a launched agent reports its spawn and its exit, so a group that is alread
   await new Promise((resolve) => child.once("exit", resolve));
   assert.deepEqual(seen, [`spawn ${child.pid}`, `exit ${child.pid}`]);
 });
+
+test("a pattern-recognized token with no safe cut in a long stderr line is masked whole, with its continuation", async () => {
+  const { source, output } = redactedStderr();
+  // The token runs on for 1,000 characters, so the cut (1,024 before the end) falls inside it.
+  source.write(`${"x".repeat(STDERR_PARTIAL_LIMIT)}=ghp_abcdefghijklmnopqrstuvwxyz0123456789${"y".repeat(1000)}`);
+  source.write("MORETOKEN more\n");
+  source.end();
+  const text = await output;
+  for (const part of ["ghp_", "abcdefghijkl", "mnopqrstuvwxyz", "0123456789", "yyyyyy", "MORETOKEN"]) assert.ok(!text.includes(part), part);
+  assert.ok(text.endsWith(" more\n"));
+});

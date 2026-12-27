@@ -5,7 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 import type { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import { assertNoHostAcpxAuthEnvironment, stockAcpRuntimeOptions } from "@paperclipai/adapter-utils/acpx-engine/stock-runtime-options";
-import { settledLength, type Redactor } from "./redact.js";
+import { settle, skipRun, type Redactor } from "./redact.js";
 import { interpose, type AcpEvidence, type GuardPolicy } from "./guard.js";
 
 type EngineOptions = NonNullable<Parameters<typeof createAcpxEngineExecutor>[0]>;
@@ -77,11 +77,14 @@ export function redactChildStderr(child: ReturnType<typeof spawn>, redact: Guard
   const clean = new PassThrough();
   const decoder = new StringDecoder("utf8");
   let rest = "";
+  let skipping = false;
   const emit = (text: string) => {
     if (text) clean.write(redact(text));
   };
   source.on("data", (chunk: Buffer | string) => {
-    rest += typeof chunk === "string" ? chunk : decoder.write(chunk);
+    let text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+    if (skipping) ({ text, skipping } = skipRun(text));
+    rest += text;
     const end = rest.lastIndexOf("\n");
     if (end >= 0) {
       emit(rest.slice(0, end + 1));
@@ -94,9 +97,10 @@ export function redactChildStderr(child: ReturnType<typeof spawn>, redact: Guard
       // has yet to arrive, and the rest would then be written unmasked. The cut
       // keeps a token that the patterns recognize whole on one side of it.
       const raw = redact.exact(rest);
-      const cut = settledLength(raw, keepLength, redact);
-      clean.write(redact(raw.slice(0, cut)));
-      rest = raw.slice(cut);
+      const settled = settle(raw, keepLength, redact);
+      clean.write(settled.out);
+      rest = settled.held;
+      skipping = skipping || settled.skipping;
     }
   });
   const finish = () => {

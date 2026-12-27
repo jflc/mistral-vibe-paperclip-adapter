@@ -509,10 +509,10 @@ test("a credential the model spells out in two output pieces is redacted in the 
   await flush();
   const text = (line: string) => (line.startsWith("{") ? (JSON.parse(line) as { text: string }).text : line);
   const joined = seen.map(text).join("");
+  const output = seen.filter((line) => line.includes('"channel":"output"')).map(text).join("");
   assert.ok(!joined.includes("sk-split-c"), joined);
-  assert.match(joined, /the key is \[redacted\] and more/);
-  assert.ok(joined.endsWith("tail sk-split-"), "a tail that never became a credential is still written, in order");
-  assert.ok(joined.indexOf("thinking") < joined.indexOf("[paperclip] plain line"));
+  assert.match(output, /^the key is \[redacted\] and more.*tail sk-split-$/s, output);
+    assert.ok(joined.includes("thinking") && joined.includes("[paperclip] plain line"));
 });
 
 test("a credential the model spells out around a status line is still redacted in the host log", async () => {
@@ -653,4 +653,38 @@ test("a stop that arrives while the first attempt is cleaned up is the run's res
   assert.equal(second.result.errorCode, "cancelled", JSON.stringify(second.result));
   assert.equal(prompts(await fakeLog(harness)).length, 1, "no retry and no prompt");
   assert.deepEqual(acpOf(second.result).leftoverProcessGroups, { found: 1, forced: 1, survivors: 0 }, "the stubborn leftover was stopped");
+});
+
+test("a token with no safe cut is masked whole, with its continuation, on stdout", async () => {
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor(["paperclip-run-jwt-1234567"]));
+  const delta = (text: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel: "output" })}\n`;
+  await log("stdout", delta("x".repeat(4200) + "=ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+  await log("stdout", delta("MORETOKEN more words"));
+  await flush();
+  const joined = seen.map((line) => (JSON.parse(line) as { text: string }).text).join("");
+  for (const part of ["ghp_", "abcdefghijkl", "mnopqrstuvwxyz", "0123456789", "MORETOKEN"]) assert.ok(!joined.includes(part), `${part}: ${joined.slice(-80)}`);
+  assert.ok(joined.endsWith(" more words"), joined.slice(-40));
+});
+
+test("pending credential text survives unrelated log lines and the other channel", async () => {
+  const secret = "abcdef123456789xyz";
+  for (const prefix of ["", "token="]) {
+    const seen: string[] = [];
+    const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+    const delta = (text: string, channel = "output") => `${JSON.stringify({ type: "acpx.text_delta", text, channel })}\n`;
+    await log("stdout", delta(`${prefix}abcdef123`));
+    await log("stderr", "warning\n");
+    await log("stdout", delta("thinking", "thought"));
+    await log("stdout", `${JSON.stringify({ type: "acpx.tool_call", title: "t" })}\n`);
+    await log("stdout", delta("456789xyz"));
+    await flush();
+    const joined = seen.map((line) => (line.startsWith('{"type":"acpx.text_delta"') ? (JSON.parse(line) as { text: string }).text : line)).join("");
+    assert.ok(!joined.includes("456789xyz") && !joined.includes("abcdef123"), `${JSON.stringify(prefix)}: ${joined}`);
+  }
+});
+
+test("a short URL password is redacted too", () => {
+  const redact = redactor(secretValues([], { env: { DATABASE_URL: "postgres://user:abc12@localhost/db" } }));
+  assert.ok(!redact("password was abc12").includes("abc12"));
 });

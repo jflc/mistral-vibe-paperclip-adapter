@@ -75,13 +75,16 @@ function secretForms(secret: string): string[] {
   return [secret, JSON.stringify(secret).slice(1, -1), ...(lines.length > 1 ? lines : [])];
 }
 
+/** Shorter values are not treated as secrets: replacing them would shred the text around them. */
+const MIN_SECRET_LENGTH = 4;
+
 /**
  * Exact secret values first, longest first so a secret that contains another
  * is replaced whole, then the shared pattern redaction (URL passwords, bearer
  * tokens, `key=value`).
  */
 export function redactor(secrets: readonly string[]): Redactor {
-  const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= 6).sort((a, b) => b.length - a.length);
+  const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
   const exact = (text: string) => values.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
   const redact = (text: string) => redactDiagnosticText(exact(text));
   // A stream that holds text back needs to know how much of a credential can still be pending.
@@ -91,31 +94,52 @@ export function redactor(secrets: readonly string[]): Redactor {
 /** How far past the held window a cut may move back to keep a pattern-matched credential whole. */
 const MAX_EXTRA_HOLD = 4096;
 
+/** What `settle` decides about text that is still being assembled. */
+export interface Settled {
+  /** Redacted, to be written now. */
+  out: string;
+  /** Raw, kept until more text shows how it continues. */
+  held: string;
+  /** A token too long to cut safely was masked whole; the rest of it, up to the next whitespace, must be dropped. */
+  skipping: boolean;
+}
+
 /**
- * Where text that is still being assembled can be cut: what lies before the
- * returned length is redacted and written now, the rest stays raw until more
- * text shows how it continues. At least `hold` characters stay raw (room for a
- * known credential that the next piece completes). The cut then moves back to a
- * word boundary until redacting the two parts gives what redacting the whole
- * gives, so that a token, a `Bearer` header or a `key=value` pair that the
- * shared patterns recognize is never cut into parts that none of them
- * recognizes: the written head would end in the credential's start, and the
- * held tail would be written later without it. When no such boundary is within
- * reach the cut stays where `hold` puts it.
+ * Splits text that is still being assembled into what can be written now and
+ * what must wait. At least `hold` characters stay raw (room for a known
+ * credential that the next piece completes). The cut then moves back to a word
+ * boundary until redacting the two parts gives what redacting the whole gives,
+ * so that a token, a `Bearer` header or a `key=value` pair that the shared
+ * patterns recognize is never cut into parts that none of them recognizes. When
+ * no such boundary is within reach the token is masked from its start, and its
+ * continuation is dropped (`skipping`): a cut there would write all of it.
  */
-export function settledLength(raw: string, hold: number, redact: (text: string) => string): number {
+export function settle(raw: string, hold: number, redact: (text: string) => string): Settled {
   const limit = raw.length - hold;
-  if (limit <= 0) return 0;
+  if (limit <= 0) return { out: "", held: raw, skipping: false };
   const whole = redact(raw);
   const floor = Math.max(0, limit - MAX_EXTRA_HOLD);
   let cut = limit;
   while (redact(raw.slice(0, cut)) + redact(raw.slice(cut)) !== whole) {
     let boundary = cut - 1;
     while (boundary > floor && !/\s/.test(raw.charAt(boundary - 1))) boundary -= 1;
-    if (boundary <= floor) return limit;
+    if (boundary <= floor) return maskRun(raw, limit, redact);
     cut = boundary;
   }
-  return cut;
+  return { out: redact(raw.slice(0, cut)), held: raw.slice(cut), skipping: false };
+}
+
+/** The whitespace-delimited run that crosses `limit` is replaced by a marker; what follows its end stays. */
+function maskRun(raw: string, limit: number, redact: (text: string) => string): Settled {
+  const start = Math.max(raw.slice(0, limit).search(/\S*$/), 0);
+  const end = raw.slice(limit).search(/\s/);
+  return { out: `${redact(raw.slice(0, start))}[redacted]`, held: end < 0 ? "" : raw.slice(limit + end), skipping: end < 0 };
+}
+
+/** Drops the start of `text` that continues a masked token; `skipping` tells whether the token goes on. */
+export function skipRun(text: string): { text: string; skipping: boolean } {
+  const end = text.search(/\s/);
+  return end < 0 ? { text: "", skipping: true } : { text: text.slice(end), skipping: false };
 }
 
 /**
@@ -148,6 +172,7 @@ type Log = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 interface Delta {
   fields: Record<string, unknown>;
   held: string;
+  skipping: boolean;
 }
 
 /** How the engine's `acpx.status` lines begin (it writes `JSON.stringify({ type: ... })`). */
@@ -158,43 +183,33 @@ const STATUS_LINE = '{"type":"acpx.status"';
  * output as its own JSON line, so a credential the model spells out in two
  * pieces is in neither line. The last `longest - 1` characters of each output
  * channel (more, when a token that the patterns recognize would otherwise be
- * cut) are therefore held back until the next piece or another log line
- * (which keeps the order) shows they do not start a credential; `flush` writes
- * what is left when the run ends. A status line (usage, context size) is no
- * such sign, since it says nothing about the text going on: it is written
- * ahead of the held tail instead of releasing it.
+ * cut) are therefore held back until the next piece of the same channel shows
+ * they do not start a credential. Other log lines and the other channel do not
+ * show that, so they pass without releasing anything; `flush` writes what is
+ * left when the run ends.
  */
 export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () => Promise<void> } {
   const deltas = new Map<string, Delta>();
   const keepLength = Math.max(0, redact.longest - 1);
   const line = (fields: Record<string, unknown>, text: string) => log("stdout", `${JSON.stringify({ ...fields, text })}\n`);
 
-  const flush = async (except?: string) => {
-    for (const [channel, delta] of [...deltas]) {
-      if (channel === except) continue;
-      deltas.delete(channel);
-      if (delta.held) await line(delta.fields, redact(delta.held));
-    }
-  };
-
   return {
-    flush: () => flush(),
+    flush: async () => {
+      for (const [channel, delta] of [...deltas]) {
+        deltas.delete(channel);
+        if (delta.held) await line(delta.fields, redact(delta.held));
+      }
+    },
     log: async (stream, chunk) => {
       const delta = stream === "stdout" ? parseDelta(chunk) : null;
-      if (!delta) {
-        if (stream === "stdout" && chunk.startsWith(STATUS_LINE)) return log(stream, redactLine(chunk, redact));
-        await flush();
-        return log(stream, redactLine(chunk, redact));
-      }
+      if (!delta) return log(stream, redactLine(chunk, redact));
       const channel = String(delta.fields.channel);
-      await flush(channel);
+      const before = deltas.get(channel);
+      const next = before?.skipping ? skipRun(delta.text) : { text: delta.text, skipping: false };
       // Held text stays raw. A pattern such as `token=` would mask the start of a credential that the next piece completes, and exact matching could then no longer find it.
-      // The cut keeps a token that the patterns recognize whole on one side of it.
-      const raw = redact.exact((deltas.get(channel)?.held ?? "") + delta.text);
-      const cut = settledLength(raw, keepLength, redact);
-      deltas.set(channel, { fields: delta.fields, held: raw.slice(cut) });
-      const out = redact(raw.slice(0, cut));
-      if (out) await line(delta.fields, out);
+      const settled = settle(redact.exact((before?.held ?? "") + next.text), keepLength, redact);
+      deltas.set(channel, { fields: delta.fields, held: settled.held, skipping: next.skipping || settled.skipping });
+      if (settled.out) await line(delta.fields, settled.out);
     },
   };
 }
