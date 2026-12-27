@@ -544,3 +544,20 @@ test("a setup failure after the config is read keeps the config's secrets out of
   assert.ok(result.errorMessage, "the run fails in setup");
   assert.ok(!JSON.stringify(result).includes("hunter2hunter2"), JSON.stringify(result));
 });
+
+test("a credential is redacted at every split point, also behind a key= prefix that patterns would mask", async () => {
+  const secret = "abcdef123456789xyz";
+  const text = `token=${secret}`;
+  for (let at = 1; at < text.length; at += 1) {
+    const seen: string[] = [];
+    const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+    const delta = (part: string) => `${JSON.stringify({ type: "acpx.text_delta", text: part, channel: "output" })}\n`;
+    await log("stdout", delta(text.slice(0, at)));
+    await log("stdout", delta(text.slice(at)));
+    await flush();
+    const joined = seen.map((line) => (JSON.parse(line) as { text: string }).text).join("");
+    for (let n = 6; n <= secret.length; n += 1) {
+      for (let i = 0; i + n <= secret.length; i += 1) assert.ok(!joined.includes(secret.slice(i, i + n)), `split ${at}: ${JSON.stringify(joined)}`);
+    }
+  }
+});
