@@ -37,7 +37,7 @@ export async function probeAcpInitialize(
     const timer = setTimeout(() => finish({ ok: false, error: `no initialize response within ${timeoutMs / 1000}s` }), timeoutMs);
     child.once("error", (error) => finish({ ok: false, error: error.message }));
     child.once("exit", (code) => {
-      const detail = redact(stderr).slice(-1000).trim().slice(0, STDERR_REPORTED);
+      const detail = redact(stderr).trim().slice(-STDERR_REPORTED);
       finish({ ok: false, error: `exited with code ${code} before answering initialize${detail ? `: ${detail}` : ""}` });
     });
     child.stderr.setEncoding("utf8");

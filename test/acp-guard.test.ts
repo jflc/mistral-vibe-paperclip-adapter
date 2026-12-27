@@ -298,3 +298,48 @@ test("an answer the guard has for the engine after the agent's stdout ended is d
   assert.deepEqual(uncaught, []);
   assert.ok(evidence.setupFailure, "the session was refused, since the policy could not be applied");
 });
+
+test("a resume nobody answered leaves the session unproven for the engine's retry in a new agent process", () => {
+  const evidence = createEvidence();
+  const first = wire({}, evidence);
+  first.engine({ id: 2, method: "session/resume", params: { sessionId: "S1", cwd: "/w" } });
+  assert.equal(first.toAgent.at(-1)?.method, "session/resume");
+  // The agent exited without answering; the retry has its own guard and the run's evidence.
+  first.guard.close();
+  const retry = wire({}, evidence);
+  retry.engine({ id: 1, method: "session/new", params: { cwd: "/w" } });
+  assert.equal(retry.toAgent.length, 0, "no fresh session is started");
+  assert.match(retry.toClient[0]?.error.message, /without proof/);
+});
+
+test("an answered resume settles it: proof the session is gone allows a fresh one", () => {
+  const evidence = createEvidence();
+  const first = wire({}, evidence);
+  first.engine({ id: 2, method: "session/resume", params: { sessionId: "S1", cwd: "/w" } });
+  first.agent({ id: 2, error: { code: -32602, message: "Session not found: S1", data: { session_id: "S1" } } });
+  assert.equal(evidence.missingSessionId, "S1");
+  assert.equal(evidence.resumeFailedUnverified, false);
+  const retry = wire({}, evidence);
+  retry.engine({ id: 1, method: "session/new", params: { cwd: "/w" } });
+  assert.equal(retry.toAgent.at(-1)?.method, "session/new");
+});
+
+test("a resume Vibe opened is not left unproven once its policy is verified", async () => {
+  const w = wire();
+  const settle = w.agentApplies({ mode: "accept-edits" });
+  await establish(w, "session/resume");
+  assert.equal(w.evidence.resumeFailedUnverified, true, "unanswered until the policy is verified");
+  for (let i = 0; i < 2; i += 1) {
+    settle();
+    await nextTick();
+  }
+  assert.equal(w.evidence.verifiedSessionId, "S1");
+  assert.equal(w.evidence.resumeFailedUnverified, false);
+});
+
+test("a resume that failed without proof stays unproven", () => {
+  const w = wire();
+  w.engine({ id: 2, method: "session/resume", params: { sessionId: "S1", cwd: "/w" } });
+  w.agent({ id: 2, error: { code: -32602, message: "Session not found" } });
+  assert.equal(w.evidence.resumeFailedUnverified, true);
+});

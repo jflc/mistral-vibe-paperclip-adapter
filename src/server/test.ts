@@ -53,7 +53,7 @@ async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<t
     return checks;
   }
   // The agent's own error text can echo its environment; the report must not carry the configured credentials.
-  const redact = redactor(secretValues(undefined, config));
+  const redact = redactor(secretValues([], config));
   const probe = await probeAcpInitialize(support.acpCommand, config.cwd, env, undefined, redact);
   if (!probe.ok) {
     checks.push({ code: "acp_initialize", level: "error", message: `${support.acpCommand} did not answer initialize: ${redact(probe.error)}` });

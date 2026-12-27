@@ -46,7 +46,8 @@ export function checkAcpSupport(config: VibeAdapterConfig, raw: Record<string, u
 export function readAcpSettings(config: VibeAdapterConfig, raw: Record<string, unknown>, scope: VibeHomeScope): AcpSettings {
   const support = checkAcpSupport(config, raw);
   for (const [label, id] of [["companyId", scope.companyId], ["agentId", scope.agentId]] as const) {
-    if (!SAFE_PATH_SEGMENT.test(id)) throw new Error(`Cannot resolve the ACP state directory: ${label} is not a safe directory name`);
+    // `test` coerces, and a missing id would otherwise reach `path.join` as a bare TypeError.
+    if (typeof id !== "string" || !SAFE_PATH_SEGMENT.test(id)) throw new Error(`Cannot resolve the ACP state directory: ${label} is not a safe directory name`);
   }
   return { ...support, stateDir: path.join(resolvePaperclipInstanceRootForAdapter(), "vibe-acp-state", scope.companyId, scope.agentId) };
 }

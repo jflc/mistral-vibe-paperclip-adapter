@@ -13,6 +13,7 @@
 // FAKE_SLOW_START_MS (delay before answering initialize), FAKE_NO_RESUME_CAP,
 // FAKE_RESUME_ERROR=generic (a missing-session error that names no session),
 // $VIBE_HOME/fake-control.json {"busy":true,"resumeError":"generic"} (same, changeable between runs),
+// {"resumeExit":true} (the agent exits while it resumes a session, without answering),
 // FAKE_STDERR_ECHO (print the run's tokens to stderr),
 // $VIBE_HOME/fake-control.json {"resumeError":"invalid"} (a -32602 that names the session but says the parameters are invalid, session intact),
 // {"emptyUsage":true} (the prompt result carries `usage: {}`).
@@ -41,7 +42,7 @@ log({
   envKeys: Object.keys(process.env).sort(),
 });
 
-if (process.env.FAKE_STDERR_ECHO) process.stderr.write(`token=${process.env.PAPERCLIP_MCP_TOKEN_0 ?? ""} key=${process.env.PAPERCLIP_API_KEY ?? ""} ${process.env.FAKE_ECHO_EXTRA ?? ""}\n`);
+if (process.env.FAKE_STDERR_ECHO) process.stderr.write(`token=${process.env.PAPERCLIP_MCP_TOKEN_0 ?? ""} key=${process.env.PAPERCLIP_API_KEY ?? ""} ${process.env.FAKE_ECHO_EXTRA ?? ""}\n${process.env.PAPERCLIP_AGENT_PRIVATE_KEY ?? ""}\n`);
 
 // Switches that must change between runs of one session are read from a file in
 // the home, because config.env is part of the engine's session fingerprint.
@@ -156,6 +157,7 @@ function handle(message) {
     }
     case "session/load":
     case "session/resume": {
+      if (control().resumeExit) process.exit(1);
       if (process.env.FAKE_BUSY || control().busy) return fail(id, -31011, "Session is open in another process.", { session_id: params.sessionId });
       if (control().resumeError === "invalid") return fail(id, -32602, `Invalid cwd for session: ${params.sessionId}`, { session_id: params.sessionId });
       if (process.env.FAKE_RESUME_ERROR === "generic" || control().resumeError === "generic") return fail(id, -32602, "Session not found");

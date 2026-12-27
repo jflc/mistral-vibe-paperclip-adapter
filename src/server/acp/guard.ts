@@ -52,10 +52,10 @@ export interface AcpEvidence {
   /** Vibe says another process holds the session open. */
   sessionBusy: boolean;
   /**
-   * A resume or load failed without proof that the session is gone, so no fresh
-   * session may follow. It lives here, not in the guard: the engine retries a
-   * failed resume with a new agent process, and every process gets its own
-   * guard but shares the run's evidence.
+   * A resume or load failed, or has not been answered, without proof that the
+   * session is gone, so no fresh session may follow. It lives here, not in the
+   * guard: the engine retries a failed resume with a new agent process, and
+   * every process gets its own guard but shares the run's evidence.
    */
   resumeFailedUnverified: boolean;
   /** A prompt reached Vibe: its side effects are no longer knowable. */
@@ -155,6 +155,8 @@ export class AcpWireGuard {
   private readonly verified = new Set<string>();
   private guardSeq = 0;
   private closed = false;
+  /** This guard set `resumeFailedUnverified` for a resume that Vibe has not answered yet. */
+  private resumePending = false;
 
   constructor(
     private readonly agentIn: NodeJS.WritableStream,
@@ -183,6 +185,7 @@ export class AcpWireGuard {
     if (method === "session/set_mode" || (method === "session/set_config_option" && ["mode", "max_turns", "model", "thinking"].includes(String(params?.configId)))) {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: `[paperclip-guard] ${method} is managed by the adapter` });
     }
+    if ((method === "session/resume" || method === "session/load") && id !== undefined) this.holdResume();
     this.forwardToAgent(line);
   }
 
@@ -292,15 +295,37 @@ export class AcpWireGuard {
       message === `Session not found: ${requested}`
     ) {
       this.evidence.missingSessionId = requested;
+      this.settleResume();
       return;
     }
     // Any other failure leaves the session's state unknown.
     this.markResumeUnverified(pending);
   }
 
+  /**
+   * From the moment a resume or load leaves for Vibe until its answer settles
+   * it, the session's state is unknown. If the agent dies first, no response
+   * ever tells the engine's retry (a new agent process, the same evidence) that
+   * the session may still exist, so the flag is set up front, not on a failure.
+   */
+  private holdResume(): void {
+    if (this.evidence.resumeFailedUnverified) return;
+    this.evidence.resumeFailedUnverified = true;
+    this.resumePending = true;
+  }
+
+  /** The answer proved the session gone, or Vibe opened it and the policy was verified: nothing is unproven any more. */
+  private settleResume(): void {
+    if (!this.resumePending) return;
+    this.resumePending = false;
+    this.evidence.resumeFailedUnverified = false;
+  }
+
   /** A failed resume or load that did not prove the session gone: no fresh session may replace it. */
   private markResumeUnverified(pending: Pending): void {
-    if (pending.method !== "session/new") this.evidence.resumeFailedUnverified = true;
+    if (pending.method === "session/new") return;
+    this.resumePending = false;
+    this.evidence.resumeFailedUnverified = true;
   }
 
   private async establish(message: Json, pending: Pending): Promise<void> {
@@ -317,6 +342,7 @@ export class AcpWireGuard {
     this.evidence.trustStatus = typeof trust === "string" ? trust : null;
     this.evidence.verifiedSessionId = sessionId;
     this.verified.add(sessionId);
+    this.settleResume();
     this.toClient(JSON.stringify(message));
   }
 

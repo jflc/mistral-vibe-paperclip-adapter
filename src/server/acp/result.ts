@@ -87,9 +87,12 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   // Session: a session held open elsewhere is healthy and must not be cleared.
   if (evidence.sessionBusy) {
     out.clearSession = false;
-    out.errorMessage = "The Vibe session is open in another process";
-    out.errorCode = "vibe_session_busy";
-    out.errorFamily = null;
+    // A stop the operator asked for, or the deadline forced, is what the run reports.
+    if (!input.hostCancelled && !deadlineStopped) {
+      out.errorMessage = "The Vibe session is open in another process";
+      out.errorCode = "vibe_session_busy";
+      out.errorFamily = null;
+    }
     if (input.previousSession) {
       out.sessionParams = { ...input.previousSession };
     }
@@ -120,8 +123,11 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   const counted = evidence.promptUsage !== null && evidence.promptUsage.inputTokens !== null && evidence.promptUsage.outputTokens !== null;
   out.usageComplete = !evidence.promptForwarded || (counted && !interrupted && out.usageComplete !== false);
 
+  // The engine acknowledges a stop when its own agent is gone; leftovers that survived SIGKILL mean the stop is not complete.
+  const { executionCancellation, ...engineJson } = out.resultJson ?? {};
   out.resultJson = {
-    ...(out.resultJson ?? {}),
+    ...engineJson,
+    ...(executionCancellation !== undefined && input.reaped.survivors === 0 ? { executionCancellation } : {}),
     acp: {
       agentVersion: evidence.agentVersion,
       verifiedSession: evidence.verifiedSessionId !== null,

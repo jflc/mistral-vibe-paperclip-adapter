@@ -12,7 +12,7 @@ import { createEvidence, type AcpEvidence } from "./guard.js";
 import { guardedRuntimeFactory, loadCreateAcpRuntime } from "./launch.js";
 import { buildVibeLaunchEnv } from "./launch-env.js";
 import { ensurePrivateStateDir, isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
-import { redactDeep, redactedLog, redactor, secretValues } from "./redact.js";
+import { hostSecrets, redactDeep, redactedLog, redactor, secretValues } from "./redact.js";
 import { mapAcpResult } from "./result.js";
 import { reapProcessGroups, type ReapReport } from "./reap.js";
 
@@ -125,6 +125,8 @@ function stoppedBeforeStart(timedOut: boolean, timeoutSec: number): AdapterExecu
     errorMessage: timedOut ? `Vibe timed out after ${timeoutSec} seconds` : "Stopped before provider startup",
     errorFamily: null,
     executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    // No process of this run exists yet, so a cancel is complete as it is acknowledged (as the CLI engine and the shared engine do).
+    ...(timedOut ? {} : { resultJson: { executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString(), forced: false } } }),
     clearSession: false,
   };
 }
@@ -144,16 +146,17 @@ interface RunRedaction {
 }
 
 export async function executeAcp(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
-  // The run token is known before anything can fail; the rest joins once the run's secrets are.
-  const redaction: RunRedaction = { redact: redactor(ctx.authToken ? [ctx.authToken] : []) };
+  // What the host hands the run is known before anything can fail; the rest joins once the run's secrets are.
+  const host = hostSecrets(ctx);
+  const redaction: RunRedaction = { redact: redactor(host) };
   try {
-    return await executeAcpInternal(ctx, redaction);
+    return await executeAcpInternal(ctx, redaction, host);
   } catch (error) {
     return setupError(error, redaction.redact);
   }
 }
 
-async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRedaction): Promise<AdapterExecutionResult> {
+async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRedaction, host: readonly string[]): Promise<AdapterExecutionResult> {
   const targetError = unsupportedExecutionTargetMessage(ctx.executionTarget, ctx.executionTransport?.remoteExecution);
   if (targetError) throw new UnsupportedExecutionTargetError(targetError);
   await ctx.onCancellationReady?.();
@@ -161,7 +164,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
   const scope = { agentId: ctx.agent.id, companyId: ctx.agent.companyId };
   const config = readConfig(ctx.config, scope);
   // A failure from here on can name config values, so their secrets are known now.
-  redaction.redact = redactor(secretValues(ctx.authToken, config));
+  redaction.redact = redactor(secretValues(host, config));
   const settings = readAcpSettings(config, ctx.config, scope);
   const deadline = startDeadline(ctx.signal, config.timeoutSec);
   try {
@@ -192,7 +195,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
       disabledTools: config.disabledTools,
       mcpServers,
     });
-    const redact = redactor([...launch.secrets, ...secretValues(ctx.authToken, config)]);
+    const redact = redactor([...launch.secrets, ...secretValues(host, config)]);
     redaction.redact = redact;
     const hostLog = redactedLog(ctx.onLog, redact);
     const createAcpRuntime = await loadCreateAcpRuntime();

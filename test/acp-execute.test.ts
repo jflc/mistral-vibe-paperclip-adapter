@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { redactedLog, redactor } from "../src/server/acp/redact.js";
+import { redactedLog, redactor, secretValues } from "../src/server/acp/redact.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
 import { fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
 
@@ -97,6 +97,23 @@ test("a resume that fails without proof stays unproven when the engine retries i
   assert.equal(prompts(await fakeLog(harness)).length, 1, "only the first run's prompt");
   const methods = (await fakeLog(harness)).filter((entry) => entry.ev === "rpc").map((entry) => String(entry.method));
   assert.equal(methods.filter((method) => method === "session/new").length, 1, "no fresh session after the failed resume");
+  assert.equal(acpOf(second.result).promptForwarded, false);
+  assert.equal(second.result.clearSession, false, "without proof the session is gone it is kept");
+  assert.equal(sessionIdOf(second.result), sessionIdOf(first.result));
+});
+
+test("an agent that dies while resuming leaves the session unproven: no fresh session replaces it", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const first = await runAcp(harness, { runId: "run-1" });
+  // Without its own record of the session the engine retries a failed resume itself, in a new agent process.
+  const stateDir = String(first.result.sessionParams?.stateDir);
+  for (const entry of await fs.readdir(stateDir)) if (entry !== "run-stderr") await fs.rm(path.join(stateDir, entry), { recursive: true, force: true });
+  await fs.writeFile(path.join(harness.vibeHome, "fake-control.json"), JSON.stringify({ resumeExit: true }));
+  const second = await runAcp(harness, { runId: "run-2", sessionParams: first.result.sessionParams ?? null });
+  assert.ok(second.result.errorMessage, "the run fails");
+  assert.equal(prompts(await fakeLog(harness)).length, 1, "only the first run's prompt");
+  const methods = (await fakeLog(harness)).filter((entry) => entry.ev === "rpc").map((entry) => String(entry.method));
+  assert.equal(methods.filter((method) => method === "session/new").length, 1, "no fresh session after a resume nobody answered");
   assert.equal(acpOf(second.result).promptForwarded, false);
   assert.equal(second.result.clearSession, false, "without proof the session is gone it is kept");
   assert.equal(sessionIdOf(second.result), sessionIdOf(first.result));
@@ -204,7 +221,7 @@ test("run-scoped credentials differ per run, stay out of the fingerprint and nev
   assert.notEqual(one?.paperclipApiKey, two?.paperclipApiKey);
   assert.notEqual((one?.mcpTokens as Record<string, string>).PAPERCLIP_MCP_TOKEN_0, (two?.mcpTokens as Record<string, string>).PAPERCLIP_MCP_TOKEN_0);
   assert.deepEqual(JSON.parse(String(one?.vibeMcpServers)), [{ name: "paperclip", transport: "streamable-http", url: "http://127.0.0.1:9/mcp", auth: { type: "static", api_key_env: "PAPERCLIP_MCP_TOKEN_0" } }]);
-  assert.deepEqual((await fakeLog(harness)).filter((entry) => entry.ev === "rpc" && entry.method === "session/new" || entry.method === "session/resume").flatMap((entry) => (entry.params as { mcpServers: unknown[] }).mcpServers), [], "one delivery channel: no ACP mcpServers");
+  assert.deepEqual((await fakeLog(harness)).filter((entry) => entry.ev === "rpc" && (entry.method === "session/new" || entry.method === "session/resume")).flatMap((entry) => (entry.params as { mcpServers: unknown[] }).mcpServers), [], "one delivery channel: no ACP mcpServers");
   for (const secret of ["mcp-synthetic-AAAAAAAA", "mcp-synthetic-BBBBBBBB", "jwt-synthetic-AAAAAAAA"]) {
     assert.deepEqual(await filesContaining(harness.root, secret), [], `${secret} on disk`);
     assert.ok(![...first.logs, ...second.logs].join("").includes(secret), `${secret} in logs`);
@@ -224,6 +241,18 @@ test("credentials the user put in env are redacted from logs and the engine's st
     assert.ok(!JSON.stringify(result).includes(secret), `${secret} in the result`);
     assert.deepEqual(await filesContaining(path.join(harness.root, "paperclip"), secret), [], `${secret} on disk`);
   }
+});
+
+test("the agent's identity key, which the engine puts into its environment, is redacted like the run token", async (t) => {
+  const harness = await makeAcpHarness(t, {}, { FAKE_STDERR_ECHO: "1" });
+  const material = "identitySyntheticKeyMaterial0123456789";
+  const privateKeyPem = `-----BEGIN PRIVATE KEY-----\n${material}\n-----END PRIVATE KEY-----\n`;
+  const { result, logs, metas } = await runAcp(harness, { runId: "run-identity", marker: "LEAK", agentIdentity: { keyId: "key-1", publicKeyPem: "public", privateKeyPem } });
+  assert.ok(metas.length > 0, "the engine reports the invocation");
+  assert.ok(!logs.join("").includes(material), "in logs");
+  assert.ok(!JSON.stringify(metas).includes(material), "in the invocation metadata");
+  assert.ok(!JSON.stringify(result).includes(material), "in the result");
+  assert.deepEqual(await filesContaining(path.join(harness.root, "paperclip"), material), [], "on disk");
 });
 
 test("an MCP server that leaves the run's list is not passed on, and Vibe's own config is not written", async (t) => {
@@ -312,6 +341,17 @@ test("cancellation during setup spawns no prompt and is safe to replay", async (
   assert.equal(result.errorCode, "cancelled");
   assert.equal(prompts(await fakeLog(harness)).length, 0);
   assert.equal(await pidAlive(spawns(await fakeLog(harness))[0]?.pid as number), false);
+});
+
+test("a run cancelled before it starts acknowledges the stop and spawns nothing", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const controller = new AbortController();
+  controller.abort();
+  const { result } = await runAcp(harness, { signal: controller.signal });
+  assert.equal(result.errorCode, "cancelled");
+  assert.deepEqual(result.executionRecovery, { kind: "bootstrap", providerWorkStarted: false });
+  assert.equal((result.resultJson as { executionCancellation: { state: string } }).executionCancellation.state, "acknowledged");
+  assert.equal(spawns(await fakeLog(harness)).length, 0);
 });
 
 test("cancellation during a prompt stops it, reports no replay marker and keeps the session resumable", async (t) => {
@@ -473,6 +513,29 @@ test("a credential the model spells out in two output pieces is redacted in the 
   assert.match(joined, /the key is \[redacted\] and more/);
   assert.ok(joined.endsWith("tail sk-split-"), "a tail that never became a credential is still written, in order");
   assert.ok(joined.indexOf("thinking") < joined.indexOf("[paperclip] plain line"));
+});
+
+test("a credential the model spells out around a status line is still redacted in the host log", async () => {
+  const secret = "sk-split-credential-0123456789";
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+  const delta = (text: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel: "output" })}\n`;
+  await log("stdout", delta("the key is sk-split-cred"));
+  await log("stdout", `${JSON.stringify({ type: "acpx.status", text: "usage", used: 10, size: 100 })}\n`);
+  await log("stdout", delta("ential-0123456789 and more"));
+  await flush();
+  const joined = seen.map((line) => (line.startsWith('{"type":"acpx.text_delta"') ? (JSON.parse(line) as { text: string }).text : line)).join("");
+  assert.ok(!joined.includes("sk-split-c"), joined);
+  assert.ok(!joined.includes("ential-0123456789"), joined);
+  assert.match(joined, /the key is \[redacted\] and more/);
+  assert.ok(seen.some((line) => line.includes('"acpx.status"')), "the status line itself is still written");
+});
+
+test("a URL password is redacted as the URL writes it, percent-encoded or not, and a malformed escape does not hide it", () => {
+  const env = { DATABASE_URL: "postgres://user:p%40ssw0rd%21x@db.local/app", CACHE_URL: "redis://:100%sure-secret@cache.local:6379", PLAIN_URL: "postgres://u:plainpass1@h/db" };
+  const redact = redactor(secretValues([], { env }));
+  const out = redact(`${env.DATABASE_URL} ${env.CACHE_URL} ${env.PLAIN_URL} and decoded p@ssw0rd!x`);
+  for (const secret of ["p%40ssw0rd%21x", "100%sure-secret", "plainpass1", "p@ssw0rd!x"]) assert.ok(!out.includes(secret), `${secret} in ${out}`);
 });
 
 test("a setup failure after the config is read keeps the config's secrets out of its message", async (t) => {

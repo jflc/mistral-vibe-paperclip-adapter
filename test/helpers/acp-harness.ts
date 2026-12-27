@@ -64,6 +64,7 @@ export interface RunOptions {
   marker?: string;
   sessionParams?: Record<string, unknown> | null;
   authToken?: string;
+  agentIdentity?: { keyId: string; publicKeyPem: string; privateKeyPem: string };
   signal?: AbortSignal;
   mcpServers?: Array<{ name: string; url: string; token: string; connectionId: string }>;
   context?: Record<string, unknown>;
@@ -80,6 +81,7 @@ export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Pro
     config: harness.config,
     context: { taskId: "TASK-1", wakeReason: "issue_assigned", marker: options.marker ?? "do the task", ...options.context },
     authToken: options.authToken ?? "paperclip-run-jwt-1",
+    ...(options.agentIdentity ? { agentIdentity: options.agentIdentity } : {}),
     signal: options.signal,
     onCancellationReady: async () => {},
     onLog: async (_stream: string, chunk: string) => {

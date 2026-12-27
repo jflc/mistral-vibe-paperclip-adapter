@@ -54,3 +54,25 @@ test("a turn Vibe answered is not reported as a timeout because the deadline fir
   assert.equal(stopped.errorCode, "vibe_timeout", "a turn the deadline stopped is still a timeout");
   assert.equal(stopped.usageComplete, false);
 });
+
+test("a stop is acknowledged only when nothing the agent started is left running", () => {
+  const cancelled: AdapterExecutionResult = { exitCode: null, signal: null, timedOut: false, errorCode: "cancelled", resultJson: { executionCancellation: { state: "acknowledged", forced: false } } };
+  const clean = mapAcpResult(cancelled, input({ hostCancelled: true }));
+  assert.deepEqual((clean.resultJson as { executionCancellation?: unknown }).executionCancellation, { state: "acknowledged", forced: false });
+  const leftover = mapAcpResult(cancelled, input({ hostCancelled: true, reaped: { found: 1, forced: 1, survivors: 1 } }));
+  assert.equal("executionCancellation" in (leftover.resultJson as object), false);
+  assert.equal(leftover.errorCode, "cancelled");
+});
+
+test("a busy session does not replace a cancel or a timeout the run reports", () => {
+  const busy = createEvidence();
+  busy.sessionBusy = true;
+  const cancelled = mapAcpResult(failed(), input({ evidence: busy, hostCancelled: true }));
+  assert.equal(cancelled.errorCode, "cancelled");
+  assert.deepEqual(cancelled.sessionParams, previousSession);
+  const timedOut = mapAcpResult(failed(), input({ evidence: busy, deadlineTimedOut: true }));
+  assert.equal(timedOut.errorCode, "vibe_timeout");
+  const plain = mapAcpResult(failed(), input({ evidence: busy }));
+  assert.equal(plain.errorCode, "vibe_session_busy");
+  assert.equal(plain.clearSession, false);
+});

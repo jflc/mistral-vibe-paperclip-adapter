@@ -53,3 +53,10 @@ test("a blank acpCommand falls back to vibe-acp, as a blank command does for the
   assert.equal(checkAcpSupport(config, { acpCommand: "   " }).acpCommand, "vibe-acp");
   assert.throws(() => checkAcpSupport(config, { acpCommand: "vibe acp" }), /acpCommand must be/);
 });
+
+test("an agent or company id that is not a string cannot form the state directory", () => {
+  const config = readConfig({ cwd: "/workspace", vibeHome: "/home/vibe" }, null);
+  for (const bad of [{ companyId: undefined, agentId: "agent-1" }, { companyId: "company-1", agentId: 7 }, { companyId: "../x", agentId: "agent-1" }]) {
+    assert.throws(() => readAcpSettings(config, {}, bad as never), /not a safe directory name/);
+  }
+});

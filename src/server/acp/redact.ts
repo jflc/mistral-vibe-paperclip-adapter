@@ -1,4 +1,6 @@
 import { redactDiagnosticText } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { redactEnvForLogs } from "@paperclipai/adapter-utils/server-utils";
 import type { VibeAdapterConfig } from "../config.js";
 
@@ -6,20 +8,43 @@ import type { VibeAdapterConfig } from "../config.js";
 export type Redactor = ((text: string) => string) & { longest: number };
 
 /**
- * Credentials this run holds besides the MCP tokens: the Paperclip run token
- * and the env values the CLI engine's own log redaction treats as secret.
+ * Credentials the host hands the run besides its config: the run token and the
+ * agent's identity key (the engine puts both into the agent's environment) and
+ * the exporter credentials of a company's observability.
  */
-export function secretValues(authToken: string | undefined, config: Pick<VibeAdapterConfig, "env">): string[] {
-  const shown = redactEnvForLogs(config.env);
-  const configured = Object.entries(config.env).filter(([key, value]) => shown[key] !== value).map(([, value]) => value);
-  return [...(authToken ? [authToken] : []), ...configured, ...Object.values(config.env).flatMap(urlPassword)];
+export function hostSecrets(ctx: Pick<AdapterExecutionContext, "authToken" | "agentIdentity" | "observability">): string[] {
+  return [
+    ...(ctx.authToken ? [ctx.authToken] : []),
+    ...(ctx.agentIdentity?.privateKeyPem ? [ctx.agentIdentity.privateKeyPem] : []),
+    ...observabilitySecretValues(ctx.observability),
+  ];
 }
 
-/** The password inside `scheme://user:password@host`, which no key name gives away. */
+/**
+ * Credentials this run holds besides the MCP tokens: the host's (`hostSecrets`)
+ * and the env values the CLI engine's own log redaction treats as secret.
+ */
+export function secretValues(host: readonly string[], config: Pick<VibeAdapterConfig, "env">): string[] {
+  const shown = redactEnvForLogs(config.env);
+  const configured = Object.entries(config.env).filter(([key, value]) => shown[key] !== value).map(([, value]) => value);
+  return [...host, ...configured, ...Object.values(config.env).flatMap(urlPassword)];
+}
+
+/**
+ * The password inside `scheme://user:password@host`, which no key name gives
+ * away: as it is written in the URL (percent-encoded, which is how a log line
+ * shows it) and, when it decodes, as the plain value.
+ */
 function urlPassword(value: string): string[] {
   try {
-    const password = decodeURIComponent(new URL(value).password);
-    return password ? [password] : [];
+    const encoded = new URL(value).password;
+    if (!encoded) return [];
+    try {
+      const decoded = decodeURIComponent(encoded);
+      return decoded === encoded ? [encoded] : [encoded, decoded];
+    } catch {
+      return [encoded];
+    }
   } catch {
     return [];
   }
@@ -66,13 +91,18 @@ interface Delta {
   held: string;
 }
 
+/** How the engine's `acpx.status` lines begin (it writes `JSON.stringify({ type: ... })`). */
+const STATUS_LINE = '{"type":"acpx.status"';
+
 /**
  * Redacts what goes to the host's log. The engine writes each piece of model
  * output as its own JSON line, so a credential the model spells out in two
  * pieces is in neither line. The last `longest - 1` characters of each output
  * channel are therefore held back until the next piece or another log line
  * (which keeps the order) shows they do not start a credential; `flush` writes
- * what is left when the run ends.
+ * what is left when the run ends. A status line (usage, context size) is no
+ * such sign, since it says nothing about the text going on: it is written
+ * ahead of the held tail instead of releasing it.
  */
 export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () => Promise<void> } {
   const deltas = new Map<string, Delta>();
@@ -92,6 +122,7 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
     log: async (stream, chunk) => {
       const delta = stream === "stdout" ? parseDelta(chunk) : null;
       if (!delta) {
+        if (stream === "stdout" && chunk.startsWith(STATUS_LINE)) return log(stream, redact(chunk));
         await flush();
         return log(stream, redact(chunk));
       }
