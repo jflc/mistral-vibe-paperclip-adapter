@@ -54,6 +54,14 @@ test("a blank acpCommand falls back to vibe-acp, as a blank command does for the
   assert.throws(() => checkAcpSupport(config, { acpCommand: "vibe acp" }), /acpCommand must be/);
 });
 
+test("acpCommand is a bare command name or an absolute path, never a path relative to the workspace", () => {
+  const config = readConfig({ cwd: "/workspace", vibeHome: "/home/vibe" }, null);
+  for (const good of ["vibe-acp", "vibe-acp3.2", "/usr/local/bin/vibe-acp", "/opt/vibe/bin/vibe-acp"]) assert.equal(checkAcpSupport(config, { acpCommand: good }).acpCommand, good);
+  for (const bad of ["./vibe-acp", "../bin/vibe-acp", "bin/vibe-acp", ".hidden", "..", "~/bin/vibe-acp", "vibe\"acp"]) {
+    assert.throws(() => checkAcpSupport(config, { acpCommand: bad }), /command name or an absolute path/, bad);
+  }
+});
+
 test("an agent or company id that is not a string cannot form the state directory", () => {
   const config = readConfig({ cwd: "/workspace", vibeHome: "/home/vibe" }, null);
   for (const bad of [{ companyId: undefined, agentId: "agent-1" }, { companyId: "company-1", agentId: 7 }, { companyId: "../x", agentId: "agent-1" }]) {

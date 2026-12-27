@@ -31,6 +31,13 @@ export interface GuardPolicy {
    * reopen a session the engine still has on record (an engine switch).
    */
   refuseResume?: boolean;
+  /**
+   * The only session `session/resume` and `session/load` may reopen: the one
+   * Paperclip stored. A request for any other id (a record the engine still
+   * holds from a run under another configuration) is answered "not found"
+   * here, so a session Paperclip no longer tracks is not brought back.
+   */
+  resumeOnly?: string;
   /** Bound on one guard request to Vibe. */
   requestTimeoutMs?: number;
 }
@@ -174,7 +181,11 @@ export class AcpWireGuard {
     const params = record(message.params);
     if (method && id !== undefined) this.clientRequests.set(JSON.stringify(id), { method, params: params ?? {} });
     if (method === "session/prompt") return this.clientPrompt(message, id);
-    if (this.policy.refuseResume && (method === "session/resume" || method === "session/load") && typeof params?.sessionId === "string") {
+    if (
+      (method === "session/resume" || method === "session/load") &&
+      typeof params?.sessionId === "string" &&
+      (this.policy.refuseResume || (this.policy.resumeOnly !== undefined && params.sessionId !== this.policy.resumeOnly))
+    ) {
       this.evidence.missingSessionId = params.sessionId;
       return this.replyToClient(id, { code: MISSING_SESSION_CODE, message: `Session not found: ${params.sessionId}` });
     }
@@ -342,6 +353,9 @@ export class AcpWireGuard {
     this.evidence.trustStatus = typeof trust === "string" ? trust : null;
     this.evidence.verifiedSessionId = sessionId;
     this.verified.add(sessionId);
+    // An earlier agent process of this run (the engine retries a failed resume in a new one) may have been refused or found the session busy; a session that is verified now and can be prompted is what the run reports.
+    this.evidence.setupFailure = null;
+    this.evidence.sessionBusy = false;
     this.settleResume();
     this.toClient(JSON.stringify(message));
   }
@@ -391,6 +405,8 @@ export class AcpWireGuard {
 
   private observePrompt(message: Json): void {
     const error = record(message.error);
+    // The last answer decides: a prompt that Vibe answered after an earlier error is not a failed run.
+    this.evidence.promptError = null;
     if (error) {
       this.evidence.promptError = {
         code: finiteNumber(error.code),

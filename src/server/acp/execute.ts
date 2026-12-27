@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
+import { type } from "../../metadata.js";
 import { groupAlive, type SpawnMeta } from "../cancellation.js";
 import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
 import { parseAcpSessionParams } from "../session.js";
@@ -131,6 +132,17 @@ function stoppedBeforeStart(timedOut: boolean, timeoutSec: number): AdapterExecu
   };
 }
 
+/** How the engine reports the run's timeout: it was given none, because the adapter keeps the one deadline itself. */
+const ENGINE_NO_TIMEOUT_LINE = "[paperclip] Adapter execution timeout: none";
+
+/** Says what really bounds the run instead of the engine's "none". */
+function withRealTimeoutLine(log: AdapterExecutionContext["onLog"], timeoutSec: number): AdapterExecutionContext["onLog"] {
+  return (stream, chunk) =>
+    stream === "stderr" && chunk.startsWith(ENGINE_NO_TIMEOUT_LINE)
+      ? log(stream, `[paperclip] Adapter execution timeout: timeoutSec=${timeoutSec} (configured via adapterConfig.timeoutSec, enforced by the adapter over the whole run).\n`)
+      : log(stream, chunk);
+}
+
 /** One engine run plus the facts that must be read the moment it returns. */
 interface Attempt {
   result: AdapterExecutionResult;
@@ -197,7 +209,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     });
     const redact = redactor([...launch.secrets, ...secretValues(host, config)]);
     redaction.redact = redact;
-    const hostLog = redactedLog(ctx.onLog, redact);
+    const hostLog = redactedLog(withRealTimeoutLine(ctx.onLog, config.timeoutSec), redact);
     const createAcpRuntime = await loadCreateAcpRuntime();
     const hasMcp = mcpServers.length > 0;
     const { runtimeMcp: _runtimeMcp, ...base } = ctx;
@@ -223,6 +235,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     const attempt = async (stored: Record<string, unknown> | null): Promise<Attempt> => {
       const evidence = createEvidence();
       const executor = createAcpxEngineExecutor({
+        // The invocation record names this adapter, not the engine's default.
+        adapterType: type,
         createRuntime: guardedRuntimeFactory(createAcpRuntime, {
           evidence,
           launchEnv: launch.env,
@@ -241,6 +255,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
             requiresMcp: hasMcp,
             isSupportedVersion: isSupportedVibeAcpVersion,
             refuseResume: stored === null,
+            // Paperclip's session is the only one that may be reopened: the engine's own record of a run under another configuration is not.
+            ...(typeof stored?.acpSessionId === "string" ? { resumeOnly: stored.acpSessionId } : {}),
           },
         }),
         warmHandles: new Map(),
@@ -288,15 +304,22 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
       // full prompt and handoff are rebuilt. The engine can resume from its own
       // saved record even when Paperclip stored no params, so this does not
       // depend on them. The replacement must not reopen that record either.
-      if (outcome.evidence.missingSessionId !== null && !outcome.evidence.promptForwarded && !deadline.signal.aborted) {
-        if (storedParams !== null) recoveredSessionId = outcome.evidence.missingSessionId;
-        const reason = legacySession
-          ? "The stored session belongs to the CLI engine"
-          : storedParams !== null
-            ? "The stored Vibe session no longer exists"
-            : "The engine's own session record was not reopened";
-        await ctx.onLog("stderr", `[paperclip-vibe] ${reason}; starting a fresh session\n`);
-        outcome = await attempt(null);
+      if (outcome.evidence.missingSessionId !== null && !outcome.evidence.promptForwarded) {
+        if (deadline.signal.aborted) {
+          // The stop arrived while the first attempt was being cleaned up, after its facts were read. No retry follows, so the run reports the stop.
+          outcome = { ...outcome, deadlineTimedOut: deadline.timedOut, hostCancelled: ctx.signal?.aborted === true };
+        } else {
+          // Only the stored session's own absence is proof that it is gone; a record of another session that the guard refused is not.
+          const storedMissing = storedParams !== null && outcome.evidence.missingSessionId === storedParams.acpSessionId;
+          if (storedMissing) recoveredSessionId = outcome.evidence.missingSessionId;
+          const reason = legacySession
+            ? "The stored session belongs to the CLI engine"
+            : storedMissing
+              ? "The stored Vibe session no longer exists"
+              : "The engine's own session record was not reopened";
+          await ctx.onLog("stderr", `[paperclip-vibe] ${reason}; starting a fresh session\n`);
+          outcome = await attempt(null);
+        }
       }
     } finally {
       // Also when the engine threw: its stderr log can hold run credentials.

@@ -5,7 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 import type { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import { assertNoHostAcpxAuthEnvironment, stockAcpRuntimeOptions } from "@paperclipai/adapter-utils/acpx-engine/stock-runtime-options";
-import type { Redactor } from "./redact.js";
+import { settledLength, type Redactor } from "./redact.js";
 import { interpose, type AcpEvidence, type GuardPolicy } from "./guard.js";
 
 type EngineOptions = NonNullable<Parameters<typeof createAcpxEngineExecutor>[0]>;
@@ -88,12 +88,15 @@ export function redactChildStderr(child: ReturnType<typeof spawn>, redact: Guard
       rest = rest.slice(end + 1);
     }
     if (rest.length > limit) {
-      // Redact before cutting: a credential inside the held text is replaced
-      // whole, and only the tail a later chunk can still complete stays raw.
-      const cleaned = redact(rest);
-      const keep = Math.min(cleaned.length, keepLength);
-      clean.write(cleaned.slice(0, cleaned.length - keep));
-      rest = cleaned.slice(cleaned.length - keep);
+      // Known credentials inside the held text are replaced whole first, and the
+      // tail a later chunk can still complete stays raw: a pattern (`token=`, a
+      // key's first characters) would mask the start of a credential whose rest
+      // has yet to arrive, and the rest would then be written unmasked. The cut
+      // keeps a token that the patterns recognize whole on one side of it.
+      const raw = redact.exact(rest);
+      const cut = settledLength(raw, keepLength, redact);
+      clean.write(redact(raw.slice(0, cut)));
+      rest = raw.slice(cut);
     }
   });
   const finish = () => {

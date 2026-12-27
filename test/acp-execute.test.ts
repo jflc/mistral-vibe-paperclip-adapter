@@ -561,3 +561,96 @@ test("a credential is redacted at every split point, also behind a key= prefix t
     }
   }
 });
+
+test("a token that only the patterns recognize is not cut into pieces that none of them recognizes", async () => {
+  const token = `ghp_${"abcdefghijklmnopqrstuvwxyz0123456789"}`;
+  const delta = (text: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel: "output" })}\n`;
+  const written = async (...pieces: string[]) => {
+    const seen: string[] = [];
+    const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor(["paperclip-run-jwt-1234567"]));
+    for (const piece of pieces) await log("stdout", delta(piece));
+    await flush();
+    return seen.map((line) => (JSON.parse(line) as { text: string }).text).join("");
+  };
+  // One piece, with the cut that holds back a known credential's length falling anywhere inside the token.
+  for (const lead of [0, 5, 10, 18, 30]) {
+    const out = await written(`${"x".repeat(lead)} the token is ${token}`);
+    for (const part of [token.slice(4, 16), token.slice(-12)]) assert.ok(!out.includes(part), `lead ${lead}: ${out}`);
+  }
+  // Two pieces, and a header whose value comes after a space.
+  for (let at = 1; at < token.length; at += 3) {
+    const out = await written(`here ${token.slice(0, at)}`, `${token.slice(at)} and more words after it`);
+    for (const part of [token.slice(4, 16), token.slice(-12)]) assert.ok(!out.includes(part), `split ${at}: ${out}`);
+  }
+  const header = await written("curl -H 'Authorization: Bearer abc", "def123456789' https://example.test and a long enough tail of text");
+  assert.ok(!header.includes("abcdef123456789") && !header.includes("def123456789"), header);
+  assert.match(header, /and a long enough tail of text/, "the text around the token is still written");
+});
+
+test("redaction keeps a serialized log line parseable when a pattern's value ends at an escaped quote", async () => {
+  const seen: string[] = [];
+  const { log } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor(["paperclip-run-jwt-1234567"]));
+  const text = 'curl -H "Authorization: Bearer abc123def" https://example.test';
+  await log("stdout", `${JSON.stringify({ type: "acpx.tool_call", name: "bash", text })}\n`);
+  await log("stdout", `${JSON.stringify({ type: "acpx.status", text: 'export API_KEY="abc123def456" && run' })}\n`);
+  assert.equal(seen.length, 2);
+  for (const line of seen) {
+    const parsed = JSON.parse(line) as { text: string };
+    assert.ok(!parsed.text.includes("abc123def"), line);
+    assert.ok(line.endsWith("\n"));
+  }
+  assert.match((JSON.parse(seen[0]!) as { text: string }).text, /^curl -H "Authorization: Bearer \*\*\*REDACTED\*\*\*" https:\/\/example\.test$/);
+});
+
+test("a configuration change and back does not bring back an older session than the one Paperclip stored", async (t) => {
+  const harness = await makeAcpHarness(t, {}, { MARKER_ENV: "A" });
+  const envOf = (value: string) => ({ ...(harness.config.env as Record<string, string>), MARKER_ENV: value });
+  const first = await runAcp(harness, { runId: "run-1" });
+  // Another configuration is another session (the engine's fingerprint covers the environment).
+  const other = await runAcp({ ...harness, config: { ...harness.config, env: envOf("B") } }, { runId: "run-2", sessionParams: first.result.sessionParams ?? null });
+  assert.notEqual(sessionIdOf(other.result), sessionIdOf(first.result));
+  // Back to the first configuration, with the second one's session stored: the engine still holds its record of the first.
+  const back = await runAcp(harness, { runId: "run-3", sessionParams: other.result.sessionParams ?? null });
+  assert.equal(back.result.errorMessage ?? null, null, JSON.stringify(back.result));
+  const entries = await fakeLog(harness);
+  const reopened = entries.filter((entry) => entry.ev === "rpc" && /^session\/(resume|load)$/.test(String(entry.method)));
+  assert.deepEqual(reopened.map((entry) => (entry.params as { sessionId: string }).sessionId), [], "no session is reopened");
+  assert.notEqual(sessionIdOf(back.result), sessionIdOf(first.result));
+  assert.notEqual(sessionIdOf(back.result), sessionIdOf(other.result));
+  assert.equal(acpOf(back.result).recoveredMissingSession, false, "the stored session was not reported missing");
+  assert.equal(prompts(entries).length, 3);
+});
+
+test("the invocation record and the log name this adapter and the deadline that really bounds the run", async (t) => {
+  const harness = await makeAcpHarness(t, { timeoutSec: 90 });
+  const { result, logs, metas } = await runAcp(harness);
+  assert.equal(result.errorMessage ?? null, null, JSON.stringify(result));
+  assert.equal((metas[0] as { adapterType?: string }).adapterType, "mistral_vibe_local");
+  const timeoutLines = logs.filter((chunk) => chunk.includes("Adapter execution timeout"));
+  assert.equal(timeoutLines.length, 1);
+  assert.match(timeoutLines[0]!, /timeoutSec=90 /);
+  assert.doesNotMatch(timeoutLines[0]!, /none/);
+  assert.deepEqual((result.resultJson as { adapterExecutionTimeout: unknown }).adapterExecutionTimeout, { timeoutSec: 90, source: "configured" });
+});
+
+test("a stop that arrives while the first attempt is cleaned up is the run's result, not the engine's error", { skip: process.platform === "win32" }, async (t) => {
+  const harness = await makeAcpHarness(t, { graceSec: 1 });
+  const first = await runAcp(harness, { runId: "run-1" });
+  // Vibe has lost the session, and its resume leaves a process in the agent's group that survives SIGTERM: the adapter stops it only after a grace period.
+  await fs.rm(path.join(harness.vibeHome, "fake-sessions"), { recursive: true, force: true });
+  await fs.writeFile(path.join(harness.vibeHome, "fake-control.json"), JSON.stringify({ resumeGrandchild: true }));
+  const controller = new AbortController();
+  const marker = `${harness.fakeLog}.term`;
+  let watching = true;
+  const watcher = (async () => {
+    while (watching && !(await fs.stat(marker).then(() => true, () => false))) await new Promise((resolve) => setTimeout(resolve, 10));
+    // The adapter has signalled the leftover group: the engine has returned and the first attempt is being cleaned up.
+    controller.abort();
+  })();
+  const second = await runAcp(harness, { runId: "run-2", sessionParams: first.result.sessionParams ?? null, signal: controller.signal });
+  watching = false;
+  await watcher;
+  assert.equal(second.result.errorCode, "cancelled", JSON.stringify(second.result));
+  assert.equal(prompts(await fakeLog(harness)).length, 1, "no retry and no prompt");
+  assert.deepEqual(acpOf(second.result).leftoverProcessGroups, { found: 1, forced: 1, survivors: 0 }, "the stubborn leftover was stopped");
+});

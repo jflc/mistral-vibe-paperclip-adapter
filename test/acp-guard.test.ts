@@ -343,3 +343,43 @@ test("a resume that failed without proof stays unproven", () => {
   w.agent({ id: 2, error: { code: -32602, message: "Session not found" } });
   assert.equal(w.evidence.resumeFailedUnverified, true);
 });
+
+test("a refusal or a busy answer of an earlier agent process does not outlive a session that was verified and answered", async () => {
+  const evidence = createEvidence();
+  const first = wire({}, evidence);
+  first.engine({ id: 2, method: "session/resume", params: { sessionId: "S1", cwd: "/w" } });
+  first.agent({ id: 2, error: { code: -31011, message: "open elsewhere" } });
+  evidence.setupFailure = "Vibe rejected mode=ask: timed out";
+  assert.equal(evidence.sessionBusy, true);
+  // The engine retries the resume in a new agent process, which Vibe opens.
+  const retry = wire({}, evidence);
+  const settle = retry.agentApplies({ mode: "accept-edits" });
+  await establish(retry, "session/resume", "S1");
+  for (let i = 0; i < 3; i += 1) {
+    settle();
+    await nextTick();
+  }
+  assert.equal(evidence.verifiedSessionId, "S1");
+  assert.equal(evidence.sessionBusy, false);
+  assert.equal(evidence.setupFailure, null);
+  // A prompt error that a later prompt answers is not the run's failure either.
+  evidence.promptError = { code: -31001, message: "rate limited", data: null };
+  retry.engine({ id: 5, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  retry.agent({ id: 5, result: { stopReason: "end_turn" } });
+  assert.equal(evidence.promptError, null);
+  assert.equal(evidence.stopReason, "end_turn");
+});
+
+test("only the stored session may be reopened: a record of any other id is answered as not found", () => {
+  const w = wire({ resumeOnly: "STORED" });
+  w.engine({ id: 2, method: "session/resume", params: { sessionId: "OTHER", cwd: "/w" } });
+  assert.equal(w.toAgent.length, 0, "the other session is not asked for");
+  assert.equal(w.toClient.at(-1)?.error.code, -32602);
+  assert.match(w.toClient.at(-1)?.error.message, /Session not found: OTHER/);
+  assert.equal(w.evidence.missingSessionId, "OTHER");
+  w.engine({ id: 3, method: "session/load", params: { sessionId: "OTHER", cwd: "/w" } });
+  assert.equal(w.toAgent.length, 0);
+  w.engine({ id: 4, method: "session/resume", params: { sessionId: "STORED", cwd: "/w" } });
+  assert.equal(w.toAgent.at(-1)?.method, "session/resume", "the stored session is asked for");
+  assert.equal(w.toAgent.at(-1)?.params.sessionId, "STORED");
+});

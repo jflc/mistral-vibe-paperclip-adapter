@@ -56,6 +56,31 @@ test("a credential longer than the retained tail is redacted when the line limit
   assert.ok(text.includes("[redacted]"));
 });
 
+test("a credential cut by the line limit is not left with a masked start and a bare tail", async () => {
+  // `sk-` followed by 12 or more characters is masked by the shared patterns, so the held-back head would be masked and the tail left bare if the tail came from the masked text.
+  const credential = "sk-split-credential-0123456789";
+  const { source, output } = redactedStderr(redactor([credential]));
+  source.write(`${"a".repeat(STDERR_PARTIAL_LIMIT)} the key is ${credential.slice(0, 24)}`);
+  source.write(`${credential.slice(24)} and more\n`);
+  source.end();
+  const text = await output;
+  assert.ok(!text.includes("456789"), `the credential's tail got through: ${JSON.stringify(text.slice(-60))}`);
+  assert.ok(!text.includes("sk-split-c"), "its start got through");
+});
+
+test("a token that only the patterns recognize is never cut at the line limit", async () => {
+  const token = `ghp_${"abcdefghijklmnopqrstuvwxyz0123456789"}`;
+  for (const lead of [0, 3, 11, 20, 40]) {
+    const { source, output } = redactedStderr(redactor(["SECRET-TOKEN-0123456789"]));
+    // The limit falls `lead` characters into the token.
+    source.write(`${"a ".repeat(STDERR_PARTIAL_LIMIT / 2)}${token.slice(0, lead)}`);
+    source.write(`${token.slice(lead)} done\n`);
+    source.end();
+    const text = await output;
+    for (const part of [token.slice(4, 16), token.slice(-12)]) assert.ok(!text.includes(part), `lead ${lead}: ${JSON.stringify(text.slice(-80))}`);
+  }
+});
+
 test("a launched agent reports its spawn and its exit, so a group that is already empty is not reaped later", async () => {
   const seen: string[] = [];
   let launch: ((input: unknown) => ChildProcess) | undefined;

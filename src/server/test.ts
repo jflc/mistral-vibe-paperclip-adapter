@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { type AdapterEnvironmentCheck, type AdapterEnvironmentTestContext, type AdapterEnvironmentTestResult, type AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
 import { checkDedicatedVibeHome, readConfig } from "./config.js";

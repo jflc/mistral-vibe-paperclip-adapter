@@ -8,6 +8,8 @@ type AcpProbe = { ok: true; result: Record<string, unknown> } | { ok: false; err
 const STDERR_KEPT = 64 * 1024;
 /** How much of the redacted stderr tail a failure report carries. */
 const STDERR_REPORTED = 300;
+/** How long after the agent exited its output is still awaited, in case a process it left behind holds its pipes. */
+const EXIT_DRAIN_MS = 250;
 
 /**
  * Readiness probe: starts the agent, sends `initialize` and stops it. No model
@@ -30,16 +32,24 @@ export async function probeAcpInitialize(
   child.stdin.on("error", () => {});
   const outcome = await new Promise<AcpProbe>((resolve) => {
     let stderr = "";
+    let drainTimer: NodeJS.Timeout | undefined;
     const finish = (value: AcpProbe) => {
       clearTimeout(timer);
+      clearTimeout(drainTimer);
       resolve(value);
     };
     const timer = setTimeout(() => finish({ ok: false, error: `no initialize response within ${timeoutMs / 1000}s` }), timeoutMs);
     child.once("error", (error) => finish({ ok: false, error: error.message }));
-    child.once("exit", (code) => {
+    const exited = (code: number | null) => {
       const detail = redact(stderr).trim().slice(-STDERR_REPORTED);
       finish({ ok: false, error: `exited with code ${code} before answering initialize${detail ? `: ${detail}` : ""}` });
+    };
+    // `exit` can come before the agent's last output was read: report on `close`,
+    // and on `exit` only when something else still holds the pipes open.
+    child.once("exit", (code) => {
+      drainTimer = setTimeout(() => exited(code), EXIT_DRAIN_MS);
     });
+    child.once("close", exited);
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderr = (stderr + chunk).slice(-STDERR_KEPT);

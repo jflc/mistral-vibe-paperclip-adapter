@@ -127,6 +127,8 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   const { executionCancellation, ...engineJson } = out.resultJson ?? {};
   out.resultJson = {
     ...engineJson,
+    // The engine ran without a timer of its own (the adapter's deadline bounds the run) and says "unlimited".
+    ...(engineJson.adapterExecutionTimeout !== undefined ? { adapterExecutionTimeout: { timeoutSec: config.timeoutSec, source: "configured" } } : {}),
     ...(executionCancellation !== undefined && input.reaped.survivors === 0 ? { executionCancellation } : {}),
     acp: {
       agentVersion: evidence.agentVersion,

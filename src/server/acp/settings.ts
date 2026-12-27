@@ -6,6 +6,13 @@ import { APPROVAL_MODES, type ApprovalMode } from "./guard.js";
 
 const ACP_COMMAND_PATTERN = /^[A-Za-z0-9_./+-]+$/;
 
+/** A bare name (looked up on the agent's PATH) or an absolute path: never a path relative to the workspace. */
+function isValidAcpCommand(command: string): boolean {
+  if (!ACP_COMMAND_PATTERN.test(command)) return false;
+  if (command.includes("/")) return path.isAbsolute(command);
+  return !command.startsWith(".");
+}
+
 /** Vibe ACP versions the prototype was verified against: 3.2.8 and later 3.2 patches. */
 export function isSupportedVibeAcpVersion(version: string): boolean {
   const match = /^3\.2\.(\d+)(?:$|[-+.])/.exec(version);
@@ -28,7 +35,7 @@ export interface AcpSettings extends AcpSupport {
  */
 export function checkAcpSupport(config: VibeAdapterConfig, raw: Record<string, unknown>): AcpSupport {
   const acpCommand = asString(raw.acpCommand, "vibe-acp").trim() || "vibe-acp";
-  if (!ACP_COMMAND_PATTERN.test(acpCommand)) {
+  if (!isValidAcpCommand(acpCommand)) {
     throw new Error("acpCommand must be a command name or an absolute path without spaces or quotes");
   }
   if (!(APPROVAL_MODES as readonly string[]).includes(config.approvalPolicy)) {

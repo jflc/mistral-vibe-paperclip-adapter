@@ -14,6 +14,7 @@
 // FAKE_RESUME_ERROR=generic (a missing-session error that names no session),
 // $VIBE_HOME/fake-control.json {"busy":true,"resumeError":"generic"} (same, changeable between runs),
 // {"resumeExit":true} (the agent exits while it resumes a session, without answering),
+// {"resumeGrandchild":true} (a resume leaves an orphaned process in the agent's group that survives SIGTERM, noting it in $FAKE_LOG.term),
 // FAKE_STDERR_ECHO (print the run's tokens to stderr),
 // $VIBE_HOME/fake-control.json {"resumeError":"invalid"} (a -32602 that names the session but says the parameters are invalid, session intact),
 // {"emptyUsage":true} (the prompt result carries `usage: {}`).
@@ -158,6 +159,11 @@ function handle(message) {
     case "session/load":
     case "session/resume": {
       if (control().resumeExit) process.exit(1);
+      if (control().resumeGrandchild) {
+        // Orphaned at once, so it stays in the agent's process group but is nobody's descendant.
+        const child = spawn("sh", ["-c", `sh -c "$LOOP" & exit 0`], { stdio: "ignore", env: { ...process.env, LOOP: `trap 'echo term >> "$FAKE_LOG.term"' TERM; while :; do sleep 0.2; done` } });
+        log({ ev: "grandchild", pid: child.pid });
+      }
       if (process.env.FAKE_BUSY || control().busy) return fail(id, -31011, "Session is open in another process.", { session_id: params.sessionId });
       if (control().resumeError === "invalid") return fail(id, -32602, `Invalid cwd for session: ${params.sessionId}`, { session_id: params.sessionId });
       if (process.env.FAKE_RESUME_ERROR === "generic" || control().resumeError === "generic") return fail(id, -32602, "Session not found");
