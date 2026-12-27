@@ -79,12 +79,12 @@ function secretForms(secret: string): string[] {
 const MIN_SECRET_LENGTH = 4;
 
 /**
- * Values that a pattern's value would end inside: whitespace, a quote or a backslash. Such a value is
- * replaced before the patterns run, or a pattern would mask its first words and leave the rest. Any other
- * value is replaced after them: it cannot be split, and it may itself be a keyword of a pattern
- * (`password`, `Bearer`) that must still be there for the pattern to mask the value after it.
+ * A value made only of letters, `_` and `-` can be a keyword of a pattern (`password`, `Bearer`, `x-api-key`), and
+ * must still be there for the pattern to mask the value after it, so it is replaced after the patterns. Any other
+ * value is a credential and is replaced before them: a pattern's value ends at whitespace, a quote, a backslash
+ * or a character such as `.`, and a pattern that ran first would mask only the start of such a credential.
  */
-const SPLITTABLE = /[\s"'`\\]/;
+const PLAIN_WORD = /^[A-Za-z_-]+$/;
 
 /**
  * Credentials are replaced longest first, so that one that contains another is replaced whole. The shared
@@ -93,8 +93,8 @@ const SPLITTABLE = /[\s"'`\\]/;
 export function redactor(secrets: readonly string[]): Redactor {
   const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
   const replace = (list: readonly string[]) => (text: string) => list.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
-  const before = replace(values.filter((value) => SPLITTABLE.test(value)));
-  const after = replace(values.filter((value) => !SPLITTABLE.test(value)));
+  const before = replace(values.filter((value) => !PLAIN_WORD.test(value)));
+  const after = replace(values.filter((value) => PLAIN_WORD.test(value)));
   const redact = (text: string) => after(redactDiagnosticText(before(text)));
   const pending = (text: string) => {
     let kept = 0;

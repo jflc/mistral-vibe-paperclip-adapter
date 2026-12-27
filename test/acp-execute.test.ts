@@ -889,3 +889,19 @@ test("a known value that is also a pattern keyword does not expose the value aft
   const redact = redactor(["password"]);
   assert.ok(!redact("mysql --password samplePrivateValue999 -h db").includes("samplePrivateValue999"));
 });
+
+test("a known credential that a pattern would cut short is replaced whole, in a tool log line and in split deltas", async () => {
+  const secret = "sk-abcdefghijklmnop.privateSuffix987";
+  const line = redactLine(JSON.stringify({ type: "acpx.tool_call", input: secret }), redactor([secret]));
+  assert.ok(!line.includes("privateSuffix987") && !line.includes("sk-abcdefghijklmnop"), line);
+  for (let at = 1; at < secret.length; at += 3) {
+    const seen: string[] = [];
+    const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+    const delta = (part: string) => `${JSON.stringify({ type: "acpx.text_delta", text: part, channel: "output" })}\n`;
+    await log("stdout", delta(secret.slice(0, at)));
+    await log("stdout", delta(secret.slice(at)));
+    await flush();
+    const joined = seen.map((entry) => (JSON.parse(entry) as { text: string }).text).join("");
+    assert.ok(!joined.includes("privateSuffix987") && !joined.includes("abcdefghijklmnop"), `split ${at}: ${joined}`);
+  }
+});
