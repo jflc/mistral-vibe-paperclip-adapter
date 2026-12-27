@@ -67,8 +67,8 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 
 ### 5. Evidence
 
-- `npm run check` (typecheck, 326 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
-- Fake tests: `test/acp-guard.test.ts` (23), `test/acp-execute.test.ts` (46), `test/acp-launch.test.ts` (6), `test/acp-contract.test.ts` (10), `test/acp-result.test.ts` (5), `test/acp-settings.test.ts` (6), `test/acp-probe.test.ts` (3).
+- `npm run check` (typecheck, 338 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
+- Fake tests: `test/acp-guard.test.ts` (24), `test/acp-execute.test.ts` (53), `test/acp-launch.test.ts` (8), `test/acp-contract.test.ts` (10), `test/acp-result.test.ts` (7), `test/acp-settings.test.ts` (6), `test/acp-probe.test.ts` (3).
 - Real run: `test/real/acp-real-vibe.ts`, all scenarios pass (basic, policy, limits, tools, mcp, recovery, overlap, cancel, timeout, errors, home). Reproduce (needs `vibe-acp` 3.2.8 on `PATH`; the scrubbed environment is deliberate because the engine and Vibe read credentials from it):
 
   ```bash
@@ -121,7 +121,7 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 
 Counted from source lines:
 
-- Added for ACP: about 1,580 lines under `src/server/acp/` (guard 475, executor 346, redact 209, result 150, launch 140, settings 110, probe 72, reap 41, launch-env 38), a vendored 183-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (about 1,900 source lines added in total).
+- Added for ACP: about 1,670 lines under `src/server/acp/` (guard 479, executor 354, redact 278, result 158, launch 144, settings 110, probe 72, reap 41, launch-env 38), a vendored 183-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (about 1,900 source lines added in total).
 - CLI code that ACP could replace if the CLI were retired: execute (432), retry (184), parse (154), runtime (123), cancellation (155): about 1,050 lines. Skills, home and session-state code (about 1,600 lines) is shared and stays.
 - So **while both engines exist the cost is purely additive (about +1,900 lines of source and about +2,200 of tests, fixtures and real-Vibe scripts)**. If the CLI were retired the source would be roughly neutral, not smaller, because the guard, launcher and reaper replace the CLI's own process, retry and parsing code.
 - Added coupling: a pinned SDK/`acpx` pair and the Vibe ACP wire behavior (error codes, `set_config_option` names and string-typed values, `VIBE_*` env layer). Each Vibe minor release needs a rerun of `test/real/` (a few minutes, local only).

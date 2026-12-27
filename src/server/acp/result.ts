@@ -101,11 +101,19 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   // Without proof that Vibe lost the session, a failed resume keeps it:
   // clearing on a transient error would orphan a healthy conversation. A
   // session Vibe already reported missing (and the run replaced) is the proof,
-  // so a failure of the replacement must not bring it back.
-  if (input.previousSession && input.recoveredSessionId === null && !evidence.promptForwarded && evidence.missingSessionId === null && out.errorCode) {
+  // so a failure of the replacement must not bring it back. Only a "not found"
+  // for the stored session itself is that proof: the guard also records the id
+  // of a record it refused on its own (the engine's record of another
+  // configuration), which says nothing about the stored session.
+  const storedMissing = input.previousSession !== null && evidence.missingSessionId === input.previousSession.acpSessionId;
+  if (input.previousSession && input.recoveredSessionId === null && !evidence.promptForwarded && !storedMissing && out.errorCode) {
     out.clearSession = false;
     out.sessionParams = { ...input.previousSession };
   }
+  // A replacement that failed before it opened a session of its own leaves the
+  // host only the stored id, which Vibe has said is gone: drop it, so the next
+  // run starts fresh instead of asking Vibe for it again.
+  if (input.recoveredSessionId !== null && !out.sessionParams && !evidence.sessionBusy) out.clearSession = true;
 
   // Replay is only safe when no prompt reached Vibe.
   if (evidence.promptForwarded) delete out.executionRecovery;

@@ -118,8 +118,21 @@ test("the engine cannot change the mode or the limit after setup", () => {
   w.engine({ id: 7, method: "session/set_config_option", params: { sessionId: "S1", configId: "max_turns", value: "999" } });
   w.engine({ id: 8, method: "session/set_config_option", params: { sessionId: "S1", configId: "model", value: "other" } });
   w.engine({ id: 9, method: "session/set_config_option", params: { sessionId: "S1", configId: "thinking", value: "high" } });
+  w.engine({ id: 10, method: "session/set_model", params: { sessionId: "S1", modelId: "other" } });
   assert.equal(w.toAgent.length, 0);
-  assert.equal(w.toClient.filter((message) => /managed by the adapter/.test(message.error?.message)).length, 5);
+  assert.equal(w.toClient.filter((message) => /managed by the adapter/.test(message.error?.message)).length, 6);
+});
+
+test("an answer to a request of the guard's own that already timed out never reaches the engine", async () => {
+  const w = wire();
+  await establish(w);
+  const [request] = w.toAgent.splice(0).filter((message) => message.method === "session/set_config_option");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.match(w.toClient.find((message) => message.id === 2)?.error.message, /timed out/);
+  const before = w.toClient.length;
+  w.agent({ id: request?.id, result: { configOptions: [{ id: "mode", currentValue: "ask" }] } });
+  await nextTick();
+  assert.equal(w.toClient.length, before, "the late answer is dropped");
 });
 
 test("only Vibe's own 'not found' for the requested id is evidence that a session is gone", async () => {

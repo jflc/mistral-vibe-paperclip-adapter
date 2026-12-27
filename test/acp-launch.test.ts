@@ -114,3 +114,14 @@ test("a pattern-recognized token with no safe cut in a long stderr line is maske
   for (const part of ["ghp_", "abcdefghijkl", "mnopqrstuvwxyz", "0123456789", "yyyyyy", "MORETOKEN"]) assert.ok(!text.includes(part), part);
   assert.ok(text.endsWith(" more\n"));
 });
+
+test("a long run of characters with no whitespace before a pattern-recognized token does not stall the host", async () => {
+  const { source, output } = redactedStderr();
+  const started = Date.now();
+  // The cut falls inside the token, and no whitespace is within reach, so the run it belongs to is masked: finding where that run starts must be linear.
+  source.write(`${"a".repeat(60_000)} Authorization: Bearer ${"A".repeat(6_000)}`);
+  source.end("\n");
+  const text = await output;
+  assert.ok(!text.includes("AAAAAAAAAA"), "the token is not written");
+  assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started} ms`);
+});

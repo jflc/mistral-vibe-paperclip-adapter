@@ -35,7 +35,28 @@ test("a failed resume without proof keeps the stored session", () => {
 test("a session Vibe reported missing does not come back when its replacement fails before a prompt", () => {
   const out = mapAcpResult(failed(), input({ recoveredSessionId: "OLD" }));
   assert.notDeepEqual(out.sessionParams, previousSession);
+  assert.equal(out.clearSession, true, "the host must not keep asking Vibe for the dead session");
   assert.equal((out.resultJson as { acp: { recoveredMissingSession: boolean } }).acp.recoveredMissingSession, true);
+});
+
+test("a replacement that opened a session of its own is stored, not cleared", () => {
+  const replacement = { runtimeSessionName: "acpx:v2:y", acpSessionId: "NEW", agent: "custom" };
+  const out = mapAcpResult({ ...failed(), sessionParams: replacement }, input({ recoveredSessionId: "OLD" }));
+  assert.deepEqual(out.sessionParams, replacement);
+  assert.notEqual(out.clearSession, true);
+});
+
+test("a record the guard refused on its own is no proof about the stored session, so a failure keeps it", () => {
+  const evidence = createEvidence();
+  // The engine's record of another configuration, answered "not found" by the guard itself.
+  evidence.missingSessionId = "ANOTHER";
+  const out = mapAcpResult(failed(), input({ evidence }));
+  assert.equal(out.clearSession, false);
+  assert.deepEqual(out.sessionParams, previousSession);
+  // Vibe's own answer for the stored id is the proof.
+  const gone = createEvidence();
+  gone.missingSessionId = "OLD";
+  assert.notDeepEqual(mapAcpResult(failed(), input({ evidence: gone })).sessionParams, previousSession);
 });
 
 test("a turn Vibe answered is not reported as a timeout because the deadline fired during cleanup", () => {

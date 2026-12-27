@@ -9,6 +9,8 @@ export type Redactor = ((text: string) => string) & {
   longest: number;
   /** Only the exact secret values, none of the shared patterns: for text that is still being assembled. */
   exact: (text: string) => string;
+  /** How many trailing characters of `text` are the start of a known credential, so that more text could still complete one. */
+  pending: (text: string) => number;
 };
 
 /**
@@ -87,8 +89,20 @@ export function redactor(secrets: readonly string[]): Redactor {
   const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
   const exact = (text: string) => values.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
   const redact = (text: string) => redactDiagnosticText(exact(text));
+  const pending = (text: string) => {
+    let kept = 0;
+    for (const value of values) {
+      for (let length = Math.min(value.length - 1, text.length); length > kept; length -= 1) {
+        if (text.endsWith(value.slice(0, length))) {
+          kept = length;
+          break;
+        }
+      }
+    }
+    return kept;
+  };
   // A stream that holds text back needs to know how much of a credential can still be pending.
-  return Object.assign(redact, { longest: values[0]?.length ?? 0, exact });
+  return Object.assign(redact, { longest: values[0]?.length ?? 0, exact, pending });
 }
 
 /** How far past the held window a cut may move back to keep a pattern-matched credential whole. */
@@ -114,7 +128,7 @@ export interface Settled {
  * no such boundary is within reach the token is masked from its start, and its
  * continuation is dropped (`skipping`): a cut there would write all of it.
  */
-export function settle(raw: string, hold: number, redact: (text: string) => string): Settled {
+export function settle(raw: string, hold: number, redact: Redactor): Settled {
   const limit = raw.length - hold;
   if (limit <= 0) return { out: "", held: raw, skipping: false };
   const whole = redact(raw);
@@ -130,10 +144,14 @@ export function settle(raw: string, hold: number, redact: (text: string) => stri
 }
 
 /** The whitespace-delimited run that crosses `limit` is replaced by a marker; what follows its end stays. */
-function maskRun(raw: string, limit: number, redact: (text: string) => string): Settled {
-  const start = Math.max(raw.slice(0, limit).search(/\S*$/), 0);
+function maskRun(raw: string, limit: number, redact: Redactor): Settled {
+  // A backward scan: `search(/\S*$/)` retries from every earlier start, which is quadratic in a long run with no whitespace.
+  let start = limit;
+  while (start > 0 && !/\s/.test(raw.charAt(start - 1))) start -= 1;
   const end = raw.slice(limit).search(/\s/);
-  return { out: `${redact(raw.slice(0, start))}[redacted]`, held: end < 0 ? "" : raw.slice(limit + end), skipping: end < 0 };
+  // A known credential that began inside the run and is not complete yet stays raw even where the run ends before it does (a credential with whitespace in it): otherwise only its tail would be left to find.
+  const kept = Math.min(end < 0 ? raw.length : limit + end, raw.length - redact.pending(raw));
+  return { out: `${redact(raw.slice(0, Math.min(start, kept)))}[redacted]`, held: raw.slice(kept), skipping: end < 0 && kept === raw.length };
 }
 
 /** Drops the start of `text` that continues a masked token; `skipping` tells whether the token goes on. */
@@ -152,19 +170,24 @@ export function redactLine(chunk: string, redact: (text: string) => string): str
   const redacted = redact(chunk);
   if (redacted === chunk || !chunk.startsWith("{")) return redacted;
   const body = chunk.trimEnd();
-  let parsed: unknown;
+  let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(body);
+    parsed = JSON.parse(body) as Record<string, unknown>;
   } catch {
     return redacted; // Not a JSON line.
   }
-  try {
-    JSON.parse(redacted);
-    return redacted;
-  } catch {
-    // The patterns cut through an escape.
+  // `type` names the kind of line. A secret that is also a word in it (`tool`) would rename the event to something no reader knows, and the line would still parse.
+  const { type, ...fields } = parsed;
+  const typeKept = typeof type !== "string" || redact(type) === type;
+  if (typeKept) {
+    try {
+      JSON.parse(redacted);
+      return redacted;
+    } catch {
+      // The patterns cut through an escape.
+    }
   }
-  return `${JSON.stringify(redactDeep(parsed, redact))}${chunk.slice(body.length)}`;
+  return `${JSON.stringify(typeKept ? redactDeep(parsed, redact) : { type, ...redactDeep(fields, redact) })}${chunk.slice(body.length)}`;
 }
 
 type Log = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
@@ -175,8 +198,24 @@ interface Delta {
   skipping: boolean;
 }
 
-/** How the engine's `acpx.status` lines begin (it writes `JSON.stringify({ type: ... })`). */
-const STATUS_LINE = '{"type":"acpx.status"';
+/** Engine events that continue a message: status lines come between the pieces of one, and text pieces are the message. */
+const CONTINUING_EVENTS = new Set(["acpx.status", "acpx.text_delta"]);
+
+/**
+ * Whether a log line is an engine event that ends a stretch of model output (a
+ * tool call, a result, an error). Nothing that follows it continues what was
+ * written before it, so held text may be written ahead of it (the engine writes
+ * `JSON.stringify({ type: ... })`).
+ */
+function endsOutput(chunk: string): boolean {
+  if (!chunk.startsWith('{"type":"acpx.')) return false;
+  try {
+    const type = (JSON.parse(chunk) as { type?: unknown }).type;
+    return typeof type === "string" && !CONTINUING_EVENTS.has(type);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Redacts what goes to the host's log. The engine writes each piece of model
@@ -185,13 +224,25 @@ const STATUS_LINE = '{"type":"acpx.status"';
  * channel (more, when a token that the patterns recognize would otherwise be
  * cut) are therefore held back until the next piece of the same channel shows
  * they do not start a credential. Other log lines and the other channel do not
- * show that, so they pass without releasing anything; `flush` writes what is
- * left when the run ends.
+ * show that, so they pass without releasing anything, except an event that ends
+ * the output (a tool call, a result): what is held is written ahead of it, so
+ * the transcript keeps its order, and only the end that could still become a
+ * known credential stays held. `flush` writes what is left when the run ends.
  */
 export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () => Promise<void> } {
   const deltas = new Map<string, Delta>();
   const keepLength = Math.max(0, redact.longest - 1);
   const line = (fields: Record<string, unknown>, text: string) => log("stdout", `${JSON.stringify({ ...fields, text })}\n`);
+  // The model's text before a tool call or a result is written before it, not after the run: the credential-length hold would otherwise keep all of a short message back.
+  // Nothing continues the text, so only the end that is the start of a known credential stays held. It is a plain cut: the held text was already stripped of known credentials, and a pattern that the cut separates (`token=` from a credential's first characters) writes nothing that matters.
+  const release = async () => {
+    for (const [channel, delta] of [...deltas]) {
+      if (!delta.held) continue;
+      const cut = delta.held.length - redact.pending(delta.held);
+      deltas.set(channel, { ...delta, held: delta.held.slice(cut) });
+      if (cut > 0) await line(delta.fields, redact(delta.held.slice(0, cut)));
+    }
+  };
 
   return {
     flush: async () => {
@@ -202,7 +253,10 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
     },
     log: async (stream, chunk) => {
       const delta = stream === "stdout" ? parseDelta(chunk) : null;
-      if (!delta) return log(stream, redactLine(chunk, redact));
+      if (!delta) {
+        if (stream === "stdout" && endsOutput(chunk)) await release();
+        return log(stream, redactLine(chunk, redact));
+      }
       const channel = String(delta.fields.channel);
       const before = deltas.get(channel);
       const next = before?.skipping ? skipRun(delta.text) : { text: delta.text, skipping: false };

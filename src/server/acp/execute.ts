@@ -55,10 +55,18 @@ function startDeadline(parent: AbortSignal | undefined, timeoutSec: number) {
  */
 const SESSION_IDENTITY_FIELDS = new Set<string>(["sessionParams", "sessionId", "sessionDisplayId"]);
 
-/** Redacts every string in a result except the session identity. */
+/**
+ * Fields the host switches on: codes and the billing identity. They are never
+ * free text, and a short secret that is also a word in one (a password
+ * `mistral` against the provider `mistral`) would rewrite the value the host
+ * reads.
+ */
+const CONTROL_FIELDS = new Set<string>(["errorCode", "errorFamily", "provider", "biller", "billingType", "usageBasis"]);
+
+/** Redacts every string in a result except the session identity and the fields the host switches on. */
 function redactResult(result: AdapterExecutionResult, redact: (text: string) => string): AdapterExecutionResult {
   return Object.fromEntries(
-    Object.entries(result).map(([key, value]) => [key, SESSION_IDENTITY_FIELDS.has(key) ? value : redactDeep(value, redact)]),
+    Object.entries(result).map(([key, value]) => [key, SESSION_IDENTITY_FIELDS.has(key) || CONTROL_FIELDS.has(key) ? value : redactDeep(value, redact)]),
   ) as unknown as AdapterExecutionResult;
 }
 

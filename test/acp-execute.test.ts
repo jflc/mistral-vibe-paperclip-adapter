@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { redactedLog, redactor, secretValues } from "../src/server/acp/redact.js";
+import { redactedLog, redactLine, redactor, secretValues } from "../src/server/acp/redact.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
 import { fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
 
@@ -512,7 +512,7 @@ test("a credential the model spells out in two output pieces is redacted in the 
   const output = seen.filter((line) => line.includes('"channel":"output"')).map(text).join("");
   assert.ok(!joined.includes("sk-split-c"), joined);
   assert.match(output, /^the key is \[redacted\] and more.*tail sk-split-$/s, output);
-    assert.ok(joined.includes("thinking") && joined.includes("[paperclip] plain line"));
+  assert.ok(joined.includes("thinking") && joined.includes("[paperclip] plain line"));
 });
 
 test("a credential the model spells out around a status line is still redacted in the host log", async () => {
@@ -687,4 +687,61 @@ test("pending credential text survives unrelated log lines and the other channel
 test("a short URL password is redacted too", () => {
   const redact = redactor(secretValues([], { env: { DATABASE_URL: "postgres://user:abc12@localhost/db" } }));
   assert.ok(!redact("password was abc12").includes("abc12"));
+});
+
+test("model text before a tool call or a result is written before it, not after the run", async () => {
+  // A run token is hundreds of characters long, and that is how much of each output channel is held back.
+  const secret = `eyJ${"a".repeat(400)}`;
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+  const delta = (text: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel: "output" })}\n`;
+  await log("stdout", delta("I'll check the file first."));
+  await log("stdout", `${JSON.stringify({ type: "acpx.tool_call", name: "bash", status: "completed", text: "ls" })}\n`);
+  await log("stdout", delta("Done: the file exists."));
+  await log("stdout", `${JSON.stringify({ type: "acpx.result", summary: "end_turn" })}\n`);
+  await flush();
+  const order = seen.map((line) => {
+    const entry = JSON.parse(line) as { type: string; text: string };
+    return entry.type === "acpx.text_delta" ? entry.text : entry.type;
+  });
+  assert.deepEqual(order, ["I'll check the file first.", "acpx.tool_call", "Done: the file exists.", "acpx.result"]);
+});
+
+test("the start of a credential stays held across a tool call and is still redacted when the rest follows", async () => {
+  const secret = "sk-split-credential-0123456789";
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+  const delta = (text: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel: "output" })}\n`;
+  await log("stdout", delta("the key is sk-split-cred"));
+  await log("stdout", `${JSON.stringify({ type: "acpx.tool_call", name: "bash" })}\n`);
+  await log("stdout", delta("ential-0123456789 and more"));
+  await flush();
+  const joined = seen.filter((line) => line.startsWith('{"type":"acpx.text_delta"')).map((line) => (JSON.parse(line) as { text: string }).text).join("");
+  assert.ok(!joined.includes("sk-split-c") && !joined.includes("ential-0123456789"), joined);
+  assert.equal(joined, "the key is [redacted] and more");
+  assert.ok(seen.findIndex((line) => line.includes("the key is ")) < seen.findIndex((line) => line.includes("acpx.tool_call")), "the text before the tool call is written first");
+});
+
+test("a credential with whitespace in it is not left half visible when a token run is masked", async () => {
+  const secret = "mTocOO\\ft9uOqH RFBIML vR\\g5V:";
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+  for (const piece of ["token=m", "TocOO\\ft9uOqH RF", "BIML", " vR\\", "g5V:\n mT", "ocOO\\ft9u", "OqH RFBI", "ML vR", "\\g5V:token="]) {
+    await log("stdout", `${JSON.stringify({ type: "acpx.text_delta", text: piece, channel: "output" })}\n`);
+  }
+  await flush();
+  const joined = seen.map((line) => (JSON.parse(line) as { text: string }).text).join("");
+  for (const part of ["RFBIML", "vR\\g5V", "ocOO", "OqH"]) assert.ok(!joined.includes(part), `${part}: ${JSON.stringify(joined)}`);
+});
+
+test("a short secret that is also a word in a log line's type or in the result's codes does not rewrite them", async (t) => {
+  const redact = redactor(secretValues([], { env: { DB_PASSWORD: "tool", API_TOKEN: "mistral" } }));
+  const line = redactLine(`${JSON.stringify({ type: "acpx.tool_call", name: "bash", text: "run tool now" })}\n`, redact);
+  assert.deepEqual(JSON.parse(line), { type: "acpx.tool_call", name: "bash", text: "run [redacted] now" });
+  assert.ok(line.endsWith("\n"));
+  const harness = await makeAcpHarness(t, {}, { API_TOKEN: "mistral" });
+  const { result } = await runAcp(harness);
+  assert.equal(result.errorMessage ?? null, null, JSON.stringify(result));
+  assert.equal(result.provider, "mistral");
+  assert.equal(result.biller, "mistral");
 });

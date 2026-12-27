@@ -104,6 +104,8 @@ type Pending = { method: string; params: Json };
 const MISSING_SESSION_CODE = -32602;
 const SESSION_BUSY_CODE = -31011;
 const GUARD_ERROR_CODE = -32603;
+/** Ids of the requests the guard sends to Vibe itself; the engine never sees their answers. */
+const GUARD_REQUEST_PREFIX = "paperclip-guard-";
 
 function record(value: unknown): Json | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
@@ -193,7 +195,7 @@ export class AcpWireGuard {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: "[paperclip-guard] refusing a fresh session: the resume failed without proof that the session is gone" });
     }
     // The engine has no business changing what the guard verified.
-    if (method === "session/set_mode" || (method === "session/set_config_option" && ["mode", "max_turns", "model", "thinking"].includes(String(params?.configId)))) {
+    if (method === "session/set_mode" || method === "session/set_model" || (method === "session/set_config_option" && ["mode", "max_turns", "model", "thinking"].includes(String(params?.configId)))) {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: `[paperclip-guard] ${method} is managed by the adapter` });
     }
     if ((method === "session/resume" || method === "session/load") && id !== undefined) this.holdResume();
@@ -213,6 +215,8 @@ export class AcpWireGuard {
         this.guardRequests.delete(key);
         return waiter(message);
       }
+      // The answer to a request of the guard's own that already timed out or was abandoned is not the engine's to see.
+      if (typeof id === "string" && id.startsWith(GUARD_REQUEST_PREFIX)) return;
       const pending = this.clientRequests.get(key);
       this.clientRequests.delete(key);
       if (pending) return void this.agentResponse(message, pending);
@@ -388,7 +392,7 @@ export class AcpWireGuard {
   }
 
   private guardRequest(method: string, params: Json): Promise<Json> {
-    const id = `paperclip-guard-${++this.guardSeq}`;
+    const id = `${GUARD_REQUEST_PREFIX}${++this.guardSeq}`;
     return new Promise((resolve) => {
       if (this.closed) return resolve({ error: { code: GUARD_ERROR_CODE, message: "Vibe exited" } });
       const timer = setTimeout(() => {
