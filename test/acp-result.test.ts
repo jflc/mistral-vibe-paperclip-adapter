@@ -122,3 +122,12 @@ test("a policy Vibe never answered is not reported as a configuration refusal", 
   assert.equal(silent.errorFamily, null);
   assert.equal(silent.errorMessage, "Vibe did not answer mode=ask: Vibe exited");
 });
+
+test("the model that was applied and read back is the one reported, not the one the session was opened with", () => {
+  const evidence = createEvidence();
+  evidence.applied.model = "mistral-small";
+  const out = mapAcpResult({ exitCode: 0, signal: null, timedOut: false, model: "mistral-large" }, input({ evidence }));
+  assert.equal(out.model, "mistral-small");
+  // Nothing was applied (no model configured): the engine's own report of Vibe's active model stands.
+  assert.equal(mapAcpResult({ exitCode: 0, signal: null, timedOut: false, model: "mistral-large" }, input()).model, "mistral-large");
+});

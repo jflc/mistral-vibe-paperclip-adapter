@@ -86,6 +86,9 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   }
   if (out.errorMessage) out.errorMessage = redact(out.errorMessage);
   if (typeof out.summary === "string") out.summary = redact(out.summary);
+  // The engine names the model the session was opened with; the guard then set the configured one and read it back,
+  // and that is the model the turn ran on.
+  if (evidence.applied.model) out.model = evidence.applied.model;
 
   // Session: a session held open elsewhere is healthy and must not be cleared.
   if (evidence.sessionBusy) {

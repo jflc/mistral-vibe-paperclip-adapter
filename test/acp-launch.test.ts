@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { redactor, type Redactor } from "../src/server/acp/redact.js";
 import { createEvidence } from "../src/server/acp/guard.js";
-import { guardedRuntimeFactory, redactChildStderr, STDERR_PARTIAL_LIMIT } from "../src/server/acp/launch.js";
+import { guardedRuntimeFactory, guardSpawnedAgent, redactChildStderr, STDERR_PARTIAL_LIMIT } from "../src/server/acp/launch.js";
 
 const SECRET = "SECRET-TOKEN-0123456789";
 const redact = redactor([SECRET]);
@@ -142,4 +143,14 @@ test("a value that follows a keyword is not written when only the keyword had to
       assert.ok(!text.includes(value.slice(0, 12)), `${shape} at ${offset}: ${text.slice(STDERR_PARTIAL_LIMIT, STDERR_PARTIAL_LIMIT + 200)}`);
     }
   }
+});
+
+test("an agent that Node could not give pipes is left to the engine, with its error event heard", () => {
+  // Out of file descriptors (EMFILE): no pipes, no pid, and the failure arrives as an `error` event on the next tick.
+  const child = new EventEmitter() as unknown as ChildProcess;
+  const spawned: number[] = [];
+  const launch = { policy: {} as never, evidence: createEvidence(), launchEnv: {}, onAgentSpawn: (pid: number) => void spawned.push(pid), redact };
+  assert.doesNotThrow(() => guardSpawnedAgent(child, launch));
+  assert.doesNotThrow(() => child.emit("error", new Error("spawn EMFILE")), "an `error` event with no listener would be an uncaught exception");
+  assert.deepEqual(spawned, []);
 });

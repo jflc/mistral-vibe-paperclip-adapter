@@ -329,6 +329,14 @@ test("a secret that is part of the reset time does not rewrite the time the host
   assert.equal(result.retryNotBefore, "2027-01-01T00:00:00.000Z");
 });
 
+test("the result names the model that was applied, not the one the session was opened with", async (t) => {
+  const harness = await makeAcpHarness(t, { model: "mistral-small" });
+  const { result } = await runAcp(harness);
+  assert.equal(result.errorMessage ?? null, null, JSON.stringify(result));
+  assert.equal(acpOf(result).applied && (acpOf(result).applied as { model: string }).model, "mistral-small");
+  assert.equal(result.model, "mistral-small");
+});
+
 test("usage is reported for runs with identical token counts, and cost is per run", async (t) => {
   const harness = await makeAcpHarness(t, {}, { FAKE_FIXED_TOKENS: "1" });
   const first = await runAcp(harness, { runId: "run-1" });
@@ -708,6 +716,8 @@ test("a stop that arrives while the first attempt is cleaned up is the run's res
   watching = false;
   await watcher;
   assert.equal(second.result.errorCode, "cancelled", JSON.stringify(second.result));
+  // The engine finished that attempt without seeing the stop, so the adapter acknowledges it: the agent and its leftovers are gone.
+  assert.equal((second.result.resultJson as { executionCancellation?: { state: string } }).executionCancellation?.state, "acknowledged", JSON.stringify(second.result.resultJson));
   assert.equal(prompts(await fakeLog(harness)).length, 1, "no retry and no prompt");
   assert.deepEqual(acpOf(second.result).leftoverProcessGroups, { found: 1, forced: 1, survivors: 0 }, "the stubborn leftover was stopped");
 });
@@ -976,4 +986,34 @@ test("keyword-like known values are still replaced after the patterns", () => {
   for (const [known, text, value] of [["Bearer", "Authorization: Bearer abcdefghijklmnop123456", "abcdefghijklmnop123456"], ["pass", "mysql --password samplePrivateValue999", "samplePrivateValue999"], ["password", "mysql --password samplePrivateValue999", "samplePrivateValue999"]] as const) {
     assert.ok(!redactor([known])(text).includes(value), known);
   }
+});
+
+test("a known value that is part of a longer keyword-like known value does not leave the rest of it behind", () => {
+  for (const [known, text] of [
+    [["hunter2", "hunter2-prod-token"], "password: hunter2-prod-token end"],
+    [["hunter2", "hunter2-prod-token"], "hunter2-prod-token end"],
+    [["hunter2", "hunter2-prod-token"], "token=hunter2-prod-token"],
+    [["pgpass1", "pgpass1-api_key"], "Authorization: Bearer pgpass1-api_key"],
+    [["secret9", "secret9.db-password"], "--password secret9.db-password"],
+  ] as const) {
+    const out = redactor([...known])(text);
+    assert.ok(!out.includes("prod-token") && !out.includes("api_key") && !out.includes("db-password"), `${known.join(" + ")}: ${out}`);
+  }
+  // The shorter value is still replaced where it stands alone, and a plain value that holds a keyword-like one is replaced whole.
+  const alone = redactor(["hunter2", "hunter2-prod-token"])("hunter2 and hunter2-prod-token");
+  assert.ok(!alone.includes("hunter2"), alone);
+  const holding = redactor(["x-hunter2-prod-token-suffix9", "hunter2-prod-token", "hunter2"])("x-hunter2-prod-token-suffix9");
+  assert.ok(!holding.includes("suffix9") && !holding.includes("hunter2"), holding);
+});
+
+test("a credential that is a JSON number, or a key, is redacted in a log line and the line stays valid JSON", () => {
+  const redact = redactor(["12345678", "keyed-credential-7"]);
+  const line = redactLine('{"type":"acpx.tool_result","content":{"pin":12345678,"list":[1,12345678],"keyed-credential-7":"x"}}\n', redact);
+  assert.ok(!line.includes("12345678") && !line.includes("keyed-credential-7"), line);
+  const parsed = JSON.parse(line) as { type: string; content: { pin: unknown; list: unknown[] } };
+  assert.equal(parsed.type, "acpx.tool_result");
+  assert.equal(parsed.content.pin, "[redacted]");
+  assert.deepEqual(parsed.content.list, [1, "[redacted]"]);
+  // A number that no credential matches stays a number.
+  assert.equal((JSON.parse(redactLine('{"type":"acpx.status","used":42,"size":99}\n', redact)) as { used: number }).used, 42);
 });

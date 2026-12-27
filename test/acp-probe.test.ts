@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -31,4 +33,15 @@ test("the agent's last words are reported even when a process it left behind hol
   assert.equal(probe.ok, false);
   assert.match(String((probe as { error: string }).error), /exited with code 3 before answering initialize: last words/);
   assert.ok(Date.now() - started < 5_000, "the report does not wait for the left-behind process to end");
+});
+
+test("an agent that Node could not give pipes (out of file descriptors) is reported, not thrown or left as an uncaught error", async () => {
+  // Node returns such a child with no stdio and reports the failure as an `error` event on the next tick.
+  const start = () => {
+    const child = new EventEmitter() as unknown as ChildProcess;
+    process.nextTick(() => child.emit("error", Object.assign(new Error("spawn vibe-acp EMFILE"), { code: "EMFILE" })));
+    return child;
+  };
+  const probe = await probeAcpInitialize("vibe-acp", os.tmpdir(), {}, 3_000, (text) => text, start);
+  assert.deepEqual(probe, { ok: false, error: "spawn vibe-acp EMFILE" });
 });

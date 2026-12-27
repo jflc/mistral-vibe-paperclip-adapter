@@ -69,8 +69,8 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 
 ### 5. Evidence
 
-- `npm run check` (typecheck, 358 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
-- Fake tests: `test/acp-guard.test.ts` (25), `test/acp-execute.test.ts` (68), `test/acp-launch.test.ts` (9), `test/acp-contract.test.ts` (11), `test/acp-result.test.ts` (9), `test/acp-settings.test.ts` (6), `test/acp-probe.test.ts` (3).
+- `npm run check` (typecheck, 366 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
+- Fake tests: `test/acp-guard.test.ts` (25), `test/acp-execute.test.ts` (73), `test/acp-launch.test.ts` (10), `test/acp-contract.test.ts` (11), `test/acp-result.test.ts` (10), `test/acp-settings.test.ts` (6), `test/acp-probe.test.ts` (4).
 - Real run: `test/real/acp-real-vibe.ts`, all scenarios pass (basic, policy, limits, tools, mcp, recovery, overlap, cancel, timeout, errors, home). Reproduce (needs `vibe-acp` 3.2.8 on `PATH`; the scrubbed environment is deliberate because the engine and Vibe read credentials from it):
 
   ```bash
@@ -120,12 +120,14 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 11. Environment values are redacted from logs, the result and the engine's stderr file by key name (the CLI engine's `redactEnvForLogs` rule), by URL password and by common token shapes. A secret under an innocuous key name that never appears as `key=value` is not detected.
 12. Residual redaction gaps (log output only, never the stored session): a credential that contains whitespace and is glued to a pattern keyword can leak its tail in rare cases; a masked run that ends exactly at the end of a buffer with the secret arriving after whitespace; values under 4 characters are not redacted (they would shred the text around them); JSON-RPC batch arrays bypass the wire guard (the stock engine never sends them); a token that only the shared patterns recognize is not recognized if a tool call arrives in the middle of it: a tool call ends the model's output, so the text held so far is written ahead of it and only the start of a known credential stays held for a continuation. The redaction logic has needed several review rounds and is the most fragile part of the prototype; a production version should hold model output until a stretch of text ends instead of cutting it.
 13. The shared engine ties an ACP session to the agent's `cwd`, `acpCommand` and every `env` value. Changing one (rotating `MISTRAL_API_KEY`, for example) starts a fresh session with the full prompt, where the CLI engine resumes by session id, `cwd` and home only. Keeping credentials out of that identity would need them delivered through the launch environment instead of `env`, which the billing identity and the redaction rely on today.
+14. Clearing `model` or `thinking` on an agent does not revert a session that is resumed: the guard sets them only when they are configured, and neither is part of the engine's session fingerprint, so a session keeps the value it was last given until a fresh one starts (unverified against a real Vibe).
+15. The engine renders `promptTemplate` without `context.paperclipWorkspace` and `context.paperclipWorkspaces`, which the adapter withholds so the engine runs in the configured `cwd`: a template that reads them renders empty where the CLI engine renders them.
 
 ## Net maintenance burden (estimate)
 
 Counted from source lines:
 
-- Added for ACP: about 1,750 lines under `src/server/acp/` (guard 479, executor 359, redact 353, result 159, launch 142, settings 110, probe 72, reap 41, launch-env 38), a vendored 183-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (about 2,000 source lines added in total).
+- Added for ACP: about 1,850 lines under `src/server/acp/` (guard 494, executor 366, redact 391, result 165, launch 158, settings 110, probe 81, reap 41, launch-env 38), a vendored 183-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (about 2,000 source lines added in total).
 - CLI code that ACP could replace if the CLI were retired: execute (432), retry (184), parse (154), runtime (123), cancellation (155): about 1,050 lines. Skills, home and session-state code (about 1,600 lines) is shared and stays.
 - So **while both engines exist the cost is purely additive (about +2,000 lines of source and about +2,200 of tests, fixtures and real-Vibe scripts)**. If the CLI were retired the source would be roughly neutral, not smaller, because the guard, launcher and reaper replace the CLI's own process, retry and parsing code.
 - Added coupling: a pinned SDK/`acpx` pair and the Vibe ACP wire behavior (error codes, `set_config_option` names and string-typed values, `VIBE_*` env layer). Each Vibe minor release needs a rerun of `test/real/` (a few minutes, local only).

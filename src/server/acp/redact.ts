@@ -109,7 +109,19 @@ export function redactor(secrets: readonly string[]): Redactor {
   const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
   const keywords = new Set(values.filter(actsAsKeyword));
   const replace = (list: readonly string[]) => (text: string) => list.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
-  const before = replace(values.filter((value) => !keywords.has(value)));
+  const plain = values.filter((value) => !keywords.has(value));
+  // A keyword-like value that holds a shorter known value (`hunter2` in `hunter2-prod-token`) would be cut by that value's
+  // replacement, and `after` would no longer match the rest of it. It is swapped for a marker in its place in the
+  // longest-first order, so a longer plain value that holds it is still replaced whole, and put back once the plain values are gone.
+  const sheltered = values.filter((value) => keywords.has(value) && plain.some((other) => value.includes(other)));
+  const steps = values.filter((value) => !keywords.has(value) || sheltered.includes(value));
+  const marker = (index: number) => `\u0000${index}\u0000`;
+  const before = sheltered.length === 0
+    ? replace(plain)
+    : (text: string) => {
+      const swapped = steps.reduce((acc, value) => acc.split(value).join(keywords.has(value) ? marker(sheltered.indexOf(value)) : "[redacted]"), text);
+      return sheltered.reduce((acc, value, index) => acc.split(marker(index)).join(value), swapped);
+    };
   const after = replace(values.filter((value) => keywords.has(value)));
   const redact = (text: string) => after(redactDiagnosticText(before(text)));
   const pending = (text: string) => {
@@ -270,9 +282,16 @@ function secretFieldMarker(key: string): string | null {
  */
 function redactFields<T>(value: T, redact: (text: string) => string, key: string | null = null): T {
   if (typeof value === "string") return ((key === null ? null : secretFieldMarker(key)) ?? redact(value)) as T;
+  // A number that is a credential (`"pin": 12345678`) is written as the marker, a string: the line stays valid JSON.
+  if (typeof value === "number") {
+    const text = String(value);
+    const clean = redact(text);
+    return (clean === text ? value : clean) as T;
+  }
   if (Array.isArray(value)) return value.map((entry) => redactFields(entry, redact)) as T;
   if (value !== null && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name, redactFields(entry, redact, name)])) as T;
+    // A key can hold a credential too (a map keyed by token); `type` names the kind of line and stays as it is.
+    return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name === "type" ? name : redact(name), redactFields(entry, redact, name)])) as T;
   }
   return value;
 }

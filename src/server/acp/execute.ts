@@ -321,7 +321,13 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
       if (outcome.evidence.missingSessionId !== null && !outcome.evidence.promptForwarded) {
         if (deadline.signal.aborted) {
           // The stop arrived while the first attempt was being cleaned up, after its facts were read. No retry follows, so the run reports the stop.
-          outcome = { ...outcome, deadlineTimedOut: deadline.timedOut, hostCancelled: ctx.signal?.aborted === true };
+          const hostCancelled = ctx.signal?.aborted === true;
+          // The engine finished that attempt without seeing the stop, so it acknowledged nothing. Its agent is gone and the
+          // leftovers were stopped with it (the result mapper withholds the acknowledgement if any survived).
+          const result = hostCancelled && outcome.result.resultJson?.executionCancellation === undefined
+            ? { ...outcome.result, resultJson: { ...outcome.result.resultJson, executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString(), forced: leftovers.forced > 0 } } }
+            : outcome.result;
+          outcome = { ...outcome, result, deadlineTimedOut: deadline.timedOut, hostCancelled };
         } else {
           // Only the stored session's own absence is proof that it is gone; a record of another session that the guard refused is not.
           const storedMissing = storedParams !== null && outcome.evidence.missingSessionId === storedParams.acpSessionId;

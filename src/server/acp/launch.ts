@@ -112,6 +112,28 @@ export function redactChildStderr(child: ReturnType<typeof spawn>, redact: Guard
 }
 
 /**
+ * Puts this run's guards on a freshly spawned agent: its pid is reported, its
+ * stderr is redacted and the wire guard sits on its stdio. Without file
+ * descriptors to spare (EMFILE, ENFILE) Node returns a child that has no pipes
+ * and reports the failure as an `error` event on the next tick: there is no
+ * stdio to guard then, and the event needs a listener of its own, as one that
+ * the engine attaches later may come too late to keep it from being uncaught.
+ */
+export function guardSpawnedAgent(child: ReturnType<typeof spawn>, launch: GuardedLaunch): void {
+  if (child.pid !== undefined) {
+    const pid = child.pid;
+    launch.onAgentSpawn(pid);
+    child.once("exit", () => launch.onAgentExit?.(pid));
+  }
+  if (!child.stdin || !child.stdout) {
+    child.once("error", () => {});
+    return;
+  }
+  redactChildStderr(child, launch.redact);
+  interpose(child, launch.policy, launch.evidence);
+}
+
+/**
  * A `createRuntime` for the engine that starts Vibe with the run's launch
  * environment and puts the wire guard on the child's stdio.
  */
@@ -127,13 +149,7 @@ export function guardedRuntimeFactory(createAcpRuntime: CreateAcpRuntime, launch
         env: { ...input.options?.env, ...launch.launchEnv },
         detached: process.platform !== "win32",
       });
-      if (child.pid !== undefined) {
-        const pid = child.pid;
-        launch.onAgentSpawn(pid);
-        child.once("exit", () => launch.onAgentExit?.(pid));
-      }
-      redactChildStderr(child, launch.redact);
-      interpose(child, launch.policy, launch.evidence);
+      guardSpawnedAgent(child, launch);
       return child;
     };
     const { getRuntimeParentContext: _parentContext, ...stock } = stockAcpRuntimeOptions({ ...options, spawnAgent: launcher as never });
