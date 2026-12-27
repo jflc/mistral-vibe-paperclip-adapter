@@ -149,9 +149,9 @@ function maskRun(raw: string, limit: number, redact: Redactor): Settled {
   let start = limit;
   while (start > 0 && !/\s/.test(raw.charAt(start - 1))) start -= 1;
   const end = raw.slice(limit).search(/\s/);
-  // A known credential that began inside the run and is not complete yet stays raw even where the run ends before it does (a credential with whitespace in it): otherwise only its tail would be left to find.
-  const kept = Math.min(end < 0 ? raw.length : limit + end, raw.length - redact.pending(raw));
-  return { out: `${redact(raw.slice(0, Math.min(start, kept)))}[redacted]`, held: raw.slice(kept), skipping: end < 0 && kept === raw.length };
+  // A run that goes on past `raw` is masked whole, a pending credential prefix inside it included. A known credential with whitespace in it that began inside a run that ends stays raw until it is complete.
+  const kept = end < 0 ? raw.length : Math.min(limit + end, raw.length - redact.pending(raw));
+  return { out: `${redact(raw.slice(0, Math.min(start, kept)))}[redacted]`, held: raw.slice(kept), skipping: end < 0 };
 }
 
 /** Drops the start of `text` that continues a masked token; `skipping` tells whether the token goes on. */
@@ -234,13 +234,14 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
   const keepLength = Math.max(0, redact.longest - 1);
   const line = (fields: Record<string, unknown>, text: string) => log("stdout", `${JSON.stringify({ ...fields, text })}\n`);
   // The model's text before a tool call or a result is written before it, not after the run: the credential-length hold would otherwise keep all of a short message back.
-  // Nothing continues the text, so only the end that is the start of a known credential stays held. It is a plain cut: the held text was already stripped of known credentials, and a pattern that the cut separates (`token=` from a credential's first characters) writes nothing that matters.
+  // Nothing continues the text, so only the end that is the start of a known credential stays held.
   const release = async () => {
     for (const [channel, delta] of [...deltas]) {
       if (!delta.held) continue;
-      const cut = delta.held.length - redact.pending(delta.held);
-      deltas.set(channel, { ...delta, held: delta.held.slice(cut) });
-      if (cut > 0) await line(delta.fields, redact(delta.held.slice(0, cut)));
+      // Through `settle`, so a token that the patterns recognize is not split at the credential prefix either.
+      const settled = settle(delta.held, redact.pending(delta.held), redact);
+      deltas.set(channel, { ...delta, held: settled.held, skipping: delta.skipping || settled.skipping });
+      if (settled.out) await line(delta.fields, settled.out);
     }
   };
 

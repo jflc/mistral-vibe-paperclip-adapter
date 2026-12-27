@@ -745,3 +745,19 @@ test("a short secret that is also a word in a log line's type or in the result's
   assert.equal(result.provider, "mistral");
   assert.equal(result.biller, "mistral");
 });
+
+test("a pattern-recognized token is not split by a pending credential prefix when a tool call releases held text", async () => {
+  const known = "ijklmnopqrstuvwxyz0123456789secretLongCredential12345678901234567890123456789";
+  const token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+  for (const continuation of [null, "tail more"]) {
+    const seen: string[] = [];
+    const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([known]));
+    const delta = (text: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel: "output" })}\n`;
+    await log("stdout", delta(token));
+    await log("stdout", `${JSON.stringify({ type: "acpx.tool_call", title: "t" })}\n`);
+    if (continuation) await log("stdout", delta(continuation));
+    await flush();
+    const joined = seen.filter((line) => line.startsWith('{"type":"acpx.text_delta"')).map((line) => (JSON.parse(line) as { text: string }).text).join("");
+    for (const part of ["ghp_abcdefgh", "ijklmnopqrstuvwxyz", "abcdefghijkl", "0123456789"]) assert.ok(!joined.includes(part), `${part}: ${joined}`);
+  }
+});
