@@ -238,4 +238,11 @@ test("the environment test never starts the agent in a home nobody chose, and re
   const explicit = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: { ...harness.config, acpCommand: script } } as never);
   assert.equal(explicit.status, "pass", JSON.stringify(explicit.checks));
   assert.equal(await fs.readFile(seen, "utf8"), harness.vibeHome);
+  // A home the operator named that does not exist yet is not created by a diagnostic.
+  await fs.rm(seen, { force: true });
+  const notYet = path.join(harness.root, "not-yet-created-home");
+  const missing = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: { ...harness.config, acpCommand: script, vibeHome: notYet } } as never);
+  assert.equal(missing.status, "pass", JSON.stringify(missing.checks));
+  assert.ok((await fs.readFile(seen, "utf8")).startsWith(path.join(os.tmpdir(), "vibe-acp-probe-")));
+  await assert.rejects(fs.stat(notYet), "the named home was not created");
 });

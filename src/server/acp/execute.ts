@@ -6,7 +6,7 @@ import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey } from "@paperclipai/a
 import { type } from "../../metadata.js";
 import { groupAlive, type SpawnMeta } from "../cancellation.js";
 import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
-import { parseAcpSessionParams } from "../session.js";
+import { parseAcpSessionParams, parseSessionParams } from "../session.js";
 import { syncSkillsForRun } from "../skills.js";
 import { UnsupportedExecutionTargetError, unsupportedExecutionTargetMessage } from "../target.js";
 import { createEvidence, type AcpEvidence } from "./guard.js";
@@ -61,7 +61,7 @@ const SESSION_IDENTITY_FIELDS = new Set<string>(["sessionParams", "sessionId", "
  * `mistral` against the provider `mistral`) would rewrite the value the host
  * reads.
  */
-const CONTROL_FIELDS = new Set<string>(["errorCode", "errorFamily", "provider", "biller", "billingType", "usageBasis"]);
+const CONTROL_FIELDS = new Set<string>(["errorCode", "errorFamily", "provider", "biller", "billingType", "usageBasis", "retryNotBefore"]);
 
 /** Redacts every string in a result except the session identity and the fields the host switches on. */
 function redactResult(result: AdapterExecutionResult, redact: (text: string) => string): AdapterExecutionResult {
@@ -220,7 +220,10 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     const hostLog = redactedLog(withRealTimeoutLine(ctx.onLog, config.timeoutSec), redact);
     const createAcpRuntime = await loadCreateAcpRuntime();
     const hasMcp = mcpServers.length > 0;
-    const { runtimeMcp: _runtimeMcp, ...base } = ctx;
+    // The engine runs in the directory `context.paperclipWorkspace` names, whatever `cwd` it is configured with. This
+    // adapter validates and runs in `config.cwd`, as the CLI engine does, so the host's workspace hints are not handed over.
+    const { runtimeMcp: _runtimeMcp, context: hostContext, ...base } = ctx;
+    const { paperclipWorkspace: _workspace, paperclipWorkspaces: _workspaces, ...context } = hostContext;
 
     const agentGroups = new Set<number>();
     const leftovers: ReapReport = { found: 0, forced: 0, survivors: 0 };
@@ -277,6 +280,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
       const onMeta = ctx.onMeta;
       const engineCtx: AdapterExecutionContext = {
         ...base,
+        context,
         config: engineConfig(config, settings),
         runtime: { ...ctx.runtime, sessionParams: stored, sessionId: null },
         signal: deadline.signal,
@@ -302,7 +306,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     // handed over, so switching engines starts fresh with the full prompt. The
     // same holds when Paperclip stored nothing: a reset session stays reset.
     const storedParams = parseAcpSessionParams(ctx.runtime.sessionParams);
-    const legacySession = !storedParams && Boolean(ctx.runtime.sessionParams);
+    const legacySession = !storedParams && parseSessionParams(ctx.runtime.sessionParams) !== null;
     let outcome: Attempt;
     let recoveredSessionId: string | null = null;
     try {

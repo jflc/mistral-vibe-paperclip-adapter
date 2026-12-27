@@ -85,6 +85,15 @@ test("a stop is acknowledged only when nothing the agent started is left running
   assert.equal(leftover.errorCode, "cancelled");
 });
 
+test("a run the deadline stopped does not claim an operator's cancel was acknowledged", () => {
+  // The engine sees the deadline as a cancel and acknowledges it; nobody asked for one.
+  const engineView: AdapterExecutionResult = { exitCode: 1, signal: null, timedOut: false, errorCode: "cancelled", resultJson: { executionCancellation: { state: "acknowledged", forced: true } } };
+  const timedOut = mapAcpResult(engineView, input({ deadlineTimedOut: true }));
+  assert.equal(timedOut.errorCode, "vibe_timeout");
+  assert.equal(timedOut.timedOut, true);
+  assert.equal("executionCancellation" in (timedOut.resultJson as object), false);
+});
+
 test("a busy session does not replace a cancel or a timeout the run reports", () => {
   const busy = createEvidence();
   busy.sessionBusy = true;

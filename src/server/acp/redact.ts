@@ -229,7 +229,36 @@ export function redactLine(chunk: string, redact: (text: string) => string): str
       // The patterns cut through an escape.
     }
   }
-  return `${JSON.stringify(typeKept ? redactDeep(parsed, redact) : { type, ...redactDeep(fields, redact) })}${chunk.slice(body.length)}`;
+  return `${JSON.stringify(typeKept ? redactFields(parsed, redact) : { type, ...redactFields(fields, redact) })}${chunk.slice(body.length)}`;
+}
+
+/**
+ * What the shared patterns put in place of the value of a field whose key names a secret (`"password":"…"`), or null
+ * when the key names none. Decided on the key alone, with a value that no pattern or credential can match.
+ */
+function secretFieldMarker(key: string): string | null {
+  const probe = JSON.stringify({ [key]: "x" });
+  const masked = redactDiagnosticText(probe);
+  if (masked === probe) return null;
+  try {
+    const value = (JSON.parse(masked) as Record<string, unknown>)[key];
+    return typeof value === "string" ? value : "[redacted]";
+  } catch {
+    return "[redacted]";
+  }
+}
+
+/**
+ * `redactDeep` for a parsed log line: a string under a key that names a secret is replaced as the text patterns would
+ * have replaced it. The patterns need the key next to the value, which a value redacted on its own no longer has.
+ */
+function redactFields<T>(value: T, redact: (text: string) => string, key: string | null = null): T {
+  if (typeof value === "string") return ((key === null ? null : secretFieldMarker(key)) ?? redact(value)) as T;
+  if (Array.isArray(value)) return value.map((entry) => redactFields(entry, redact)) as T;
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name, redactFields(entry, redact, name)])) as T;
+  }
+  return value;
 }
 
 type Log = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
@@ -278,11 +307,14 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
   // The model's text before a tool call or a result is written before it, not after the run: the credential-length hold would otherwise keep all of a short message back.
   // Nothing continues the text, so only the end that is the start of a known credential stays held.
   const release = async () => {
-    for (const [channel, delta] of [...deltas]) {
-      if (!delta.held) continue;
+    for (const channel of [...deltas.keys()]) {
+      // Read again each time: writing the previous channel's text waited, and a piece may have arrived meanwhile.
+      const delta = deltas.get(channel);
+      if (!delta || (!delta.held && !delta.skipping)) continue;
       // Through `settle`, so a token that the patterns recognize is not split at the credential prefix either.
-      const settled = settle(delta.held, redact.pending(delta.held), redact);
-      deltas.set(channel, { ...delta, held: settled.held, skipping: delta.skipping || settled.skipping });
+      const settled = delta.held ? settle(delta.held, redact.pending(delta.held), redact) : { out: "", held: "", skipping: false };
+      // The output ended here, so the rest of a token that was masked whole is not carried into what comes next.
+      deltas.set(channel, { ...delta, held: settled.held, skipping: false });
       if (settled.out) await line(delta.fields, settled.out);
     }
   };

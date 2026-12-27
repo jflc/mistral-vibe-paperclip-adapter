@@ -132,12 +132,13 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   out.usageComplete = !evidence.promptForwarded || (counted && !interrupted && out.usageComplete !== false);
 
   // The engine acknowledges a stop when its own agent is gone; leftovers that survived SIGKILL mean the stop is not complete.
+  // Only a stop the operator asked for is acknowledged: the engine also sees the deadline as a cancel, which no one requested.
   const { executionCancellation, ...engineJson } = out.resultJson ?? {};
   out.resultJson = {
     ...engineJson,
     // The engine ran without a timer of its own (the adapter's deadline bounds the run) and says "unlimited".
     ...(engineJson.adapterExecutionTimeout !== undefined ? { adapterExecutionTimeout: { timeoutSec: config.timeoutSec, source: "configured" } } : {}),
-    ...(executionCancellation !== undefined && input.reaped.survivors === 0 ? { executionCancellation } : {}),
+    ...(executionCancellation !== undefined && input.hostCancelled && input.reaped.survivors === 0 ? { executionCancellation } : {}),
     acp: {
       agentVersion: evidence.agentVersion,
       verifiedSession: evidence.verifiedSessionId !== null,

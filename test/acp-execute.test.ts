@@ -140,6 +140,26 @@ test("a stored CLI session is not resumed over ACP: a fresh session starts and t
   assert.ok(!(await fakeLog(harness)).some((entry) => entry.ev === "rpc" && entry.method === "session/resume"));
 });
 
+test("empty session params are not mistaken for a CLI session", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const { result, logs } = await runAcp(harness, { sessionParams: {} });
+  assert.equal(result.errorMessage ?? null, null);
+  assert.equal(acpOf(result).legacySessionIgnored, false);
+  assert.ok(!logs.some((line) => line.includes("belongs to the CLI engine")));
+});
+
+test("the agent runs in the configured cwd, not in a workspace the host's context names", { skip: process.platform === "win32" }, async (t) => {
+  const harness = await makeAcpHarness(t);
+  const other = path.join(harness.root, "host-workspace");
+  await fs.mkdir(other);
+  const workspace = { cwd: other, source: "project_primary", strategy: "project_primary", workspaceId: "w1" };
+  const { result } = await runAcp(harness, { context: { paperclipWorkspace: workspace, paperclipWorkspaces: [workspace] } });
+  assert.equal(result.errorMessage ?? null, null, JSON.stringify(result));
+  const [spawned] = spawns(await fakeLog(harness));
+  assert.equal(await fs.realpath(String(spawned?.cwd)), await fs.realpath(harness.cwd));
+  assert.equal(await fs.realpath(String(result.sessionParams?.cwd)), await fs.realpath(harness.cwd));
+});
+
 test("a mode that Vibe does not apply refuses setup before any prompt", async (t) => {
   const harness = await makeAcpHarness(t, { approvalPolicy: "ask" }, { FAKE_STALE_MODE: "1" });
   const { result } = await runAcp(harness);
@@ -296,6 +316,13 @@ test("provider errors keep their structure: quota with reset, rate limit, config
   const auth = await run("AUTH_ERROR");
   assert.deepEqual([auth.errorCode, auth.errorFamily], ["vibe_auth_error", "configuration"]);
   for (const result of [usage, rate, config, auth]) assert.equal(result.usageComplete, false);
+});
+
+test("a secret that is part of the reset time does not rewrite the time the host reads", async (t) => {
+  const harness = await makeAcpHarness(t, {}, { API_TOKEN: "2027-01" });
+  const { result } = await runAcp(harness, { marker: "USAGE_LIMIT" });
+  assert.equal(result.errorCode, "vibe_usage_limit");
+  assert.equal(result.retryNotBefore, "2027-01-01T00:00:00.000Z");
 });
 
 test("usage is reported for runs with identical token counts, and cost is per run", async (t) => {
@@ -600,6 +627,32 @@ test("redaction keeps a serialized log line parseable when a pattern's value end
     assert.ok(line.endsWith("\n"));
   }
   assert.match((JSON.parse(seen[0]!) as { text: string }).text, /^curl -H "Authorization: Bearer \*\*\*REDACTED\*\*\*" https:\/\/example\.test$/);
+});
+
+test("a secret-named field is still masked when a pattern's value ends at an escaped quote in the same line", () => {
+  const redact = redactor([]);
+  const input = { password: "opaque-value-1", token: "opaque-value-2", command: 'curl -H "Authorization: Bearer abc123def"', nested: { api_key: "opaque-value-3", note: "plain" } };
+  const line = redactLine(`${JSON.stringify({ type: "acpx.tool_call", name: "bash", input })}\n`, redact);
+  assert.ok(line.endsWith("\n"));
+  const parsed = JSON.parse(line) as { type: string; input: typeof input };
+  assert.equal(parsed.type, "acpx.tool_call");
+  for (const leaked of ["opaque-value-1", "opaque-value-2", "opaque-value-3", "abc123def"]) assert.ok(!line.includes(leaked), leaked);
+  assert.equal(parsed.input.nested.note, "plain", "values under other keys are kept");
+  assert.match(parsed.input.command, /^curl -H "Authorization: Bearer \*\*\*REDACTED\*\*\*"$/);
+});
+
+test("a token masked whole at the end of a message does not swallow the first word of the next one", async () => {
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([]));
+  const delta = (text: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel: "output" })}\n`;
+  // A run with no whitespace that is far longer than a cut may move back, so it is masked from its start.
+  await log("stdout", delta(`${"intro ".repeat(1200)} ghp_${"A".repeat(36)}${"y".repeat(7000)}`));
+  await log("stdout", `${JSON.stringify({ type: "acpx.tool_call", name: "bash", status: "pending" })}\n`);
+  await log("stdout", delta("Hello world, the next message"));
+  await flush();
+  const joined = seen.filter((line) => line.startsWith('{"type":"acpx.text_delta"')).map((line) => (JSON.parse(line) as { text: string }).text).join("");
+  assert.ok(!joined.includes("ghp_") && !joined.includes("yyyyyyyy"), "the token is not written");
+  assert.ok(joined.endsWith("Hello world, the next message"), joined.slice(-60));
 });
 
 test("a configuration change and back does not bring back an older session than the one Paperclip stored", async (t) => {
