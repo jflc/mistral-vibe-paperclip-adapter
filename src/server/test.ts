@@ -86,6 +86,9 @@ async function probeAcp(checks: AdapterEnvironmentCheck[], config: ReturnType<ty
   if (config.approvalPolicy === "auto-approve") {
     checks.push({ code: "approval", level: "warn", message: "auto-approve allows every Vibe tool call without confirmation.", hint: "Use accept-edits or ask unless this workspace is fully isolated." });
   }
+  if (config.trustWorkspace) {
+    checks.push({ code: "trust", level: "info", message: "trustWorkspace is not applied over ACP: Vibe runs in this workspace untrusted, so project configuration and skills are not loaded.", hint: "Use the CLI engine to pass --trust." });
+  }
   return checks;
 }
 

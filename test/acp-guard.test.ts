@@ -210,6 +210,29 @@ test("a resumed session is verified under the requested id", async () => {
   assert.equal(w.toAgent.filter((message) => message.method === "session/prompt").length, 1);
 });
 
+test("a Vibe that stays silent or exits while the policy is applied is not recorded as rejecting it", async () => {
+  const silent = wire({ requestTimeoutMs: 20 });
+  await establish(silent);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.match(String(silent.evidence.setupFailure), /did not answer mode=ask: session\/set_config_option timed out/);
+  assert.equal(silent.evidence.setupUnanswered, true);
+
+  const exited = wire();
+  await establish(exited);
+  exited.guard.close();
+  await nextTick();
+  assert.match(String(exited.evidence.setupFailure), /did not answer mode=ask: Vibe exited/);
+  assert.equal(exited.evidence.setupUnanswered, true);
+
+  const rejected = wire();
+  await establish(rejected);
+  const [request] = rejected.toAgent.splice(0).filter((message) => message.method === "session/set_config_option");
+  rejected.agent({ id: request?.id, error: { code: -32602, message: "Unsupported config option mode" } });
+  await nextTick();
+  assert.match(String(rejected.evidence.setupFailure), /rejected mode=ask/);
+  assert.equal(rejected.evidence.setupUnanswered, false);
+});
+
 test("version and capabilities are checked at initialize", () => {
   const cases: Array<[Json, RegExp]> = [
     [{ agentInfo: { version: "3.1.0" }, agentCapabilities: {} }, /3\.1\.0 is not a supported/],

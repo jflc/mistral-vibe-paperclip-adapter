@@ -86,7 +86,7 @@ Alternatively, inject `MISTRAL_API_KEY` or another supported provider credential
 
 ## Experimental ACP execution (opt-in)
 
-Set `executionEngine: "acp-experimental"` to run an agent through the shared Paperclip ACP engine and `vibe-acp` (3.2.8 or a later 3.2 patch) instead of the Vibe CLI. The default is `"cli"` and is unchanged. `acpCommand` (default `vibe-acp`) names the executable. Existing CLI sessions are never resumed over ACP and the reverse, so switching engines starts a fresh session.
+Set `executionEngine: "acp-experimental"` to run an agent through the shared Paperclip ACP engine and `vibe-acp` (3.2.8 or a later 3.2 patch) instead of the Vibe CLI. The default is `"cli"` and is unchanged. `acpCommand` (default `vibe-acp`) names the executable. Existing CLI sessions are never resumed over ACP and the reverse, so switching engines starts a fresh session. An ACP session is also tied to the agent's `cwd`, `acpCommand` and `env` values: changing one of them (rotating `MISTRAL_API_KEY`, for example) starts a fresh session.
 
 This is a prototype, not a migration. It fails closed, before any model call, for settings it cannot apply and verify: `approvalPolicy: smart-approve`, `maxPrice`, `maxTokens` and `agent`. It does not apply `trustWorkspace`. Mode, model and thinking are applied and read back before the first prompt; `maxTurns` is applied and Vibe's acceptance is checked, but not read back. See [docs/acp-prototype.md](docs/acp-prototype.md) for the parity matrix, evidence, known gaps and recommendation.
 

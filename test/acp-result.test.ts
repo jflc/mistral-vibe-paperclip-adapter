@@ -106,3 +106,19 @@ test("a busy session does not replace a cancel or a timeout the run reports", ()
   assert.equal(plain.errorCode, "vibe_session_busy");
   assert.equal(plain.clearSession, false);
 });
+
+test("a policy Vibe never answered is not reported as a configuration refusal", () => {
+  const refused = createEvidence();
+  refused.setupFailure = "Vibe rejected model=x: Unsupported";
+  const out = mapAcpResult({ exitCode: 1, signal: null, timedOut: false, errorCode: "boom", errorMessage: "boom" }, input({ evidence: refused }));
+  assert.equal(out.errorCode, "vibe_acp_setup_refused");
+  assert.equal(out.errorFamily, "configuration");
+
+  const unanswered = createEvidence();
+  unanswered.setupFailure = "Vibe did not answer mode=ask: Vibe exited";
+  unanswered.setupUnanswered = true;
+  const silent = mapAcpResult({ exitCode: 1, signal: null, timedOut: false, errorCode: "boom", errorMessage: "boom" }, input({ evidence: unanswered }));
+  assert.equal(silent.errorCode, "vibe_acp_setup_unanswered");
+  assert.equal(silent.errorFamily, null);
+  assert.equal(silent.errorMessage, "Vibe did not answer mode=ask: Vibe exited");
+});

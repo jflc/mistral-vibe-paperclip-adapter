@@ -156,8 +156,11 @@ test("the environment test checks ACP readiness with no model request", async (t
   assert.equal(ok.status, "pass", JSON.stringify(ok.checks));
   assert.ok(ok.checks.some((check) => check.code === "acp_initialize" && /3\.2\.8/.test(check.message)));
   assert.ok(ok.checks.some((check) => check.code === "billing_identity" && /metered API/.test(check.message)));
+  assert.ok(ok.checks.some((check) => check.code === "trust" && check.level === "info" && /not applied/.test(check.message)), "the default trustWorkspace is not honored over ACP, and the test says so");
   assert.equal(prompts(await fakeLog(harness)).length, 0);
   assert.equal((await fakeLog(harness)).filter((entry) => entry.ev === "rpc").map((entry) => entry.method).join(), "initialize");
+  const untrusted = await testEnvironment(ctx({ ...harness.config, trustWorkspace: false }));
+  assert.ok(!untrusted.checks.some((check) => check.code === "trust"), "nothing to say when trust was not asked for");
 
   const old = await makeAcpHarness(t, {}, { FAKE_VERSION: "3.1.0" });
   const refused = await testEnvironment(ctx(old.config));

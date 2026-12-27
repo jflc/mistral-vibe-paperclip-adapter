@@ -67,12 +67,13 @@ export function redactDeep<T>(value: T, redact: (text: string) => string): T {
 /**
  * The forms a secret takes in output: as it is, JSON-escaped (log lines are
  * JSON, so a value with a quote, backslash or newline appears escaped), and
- * for a multi-line value such as a key, each line on its own (output is
- * redacted line by line, so the whole value never appears in one piece).
+ * for a multi-line value such as a key, each line on its own, raw and
+ * JSON-escaped (output is redacted line by line, so the whole value never
+ * appears in one piece, and a line of a JSON credential holds quotes).
  */
 function secretForms(secret: string): string[] {
   const lines = secret.split(/\r?\n/).map((line) => line.trim());
-  return [secret, JSON.stringify(secret).slice(1, -1), ...(lines.length > 1 ? lines : [])];
+  return [secret, JSON.stringify(secret).slice(1, -1), ...(lines.length > 1 ? lines.flatMap((line) => [line, JSON.stringify(line).slice(1, -1)]) : [])];
 }
 
 /** Shorter values are not treated as secrets: replacing them would shred the text around them. */
@@ -88,7 +89,9 @@ const PLAIN_WORD = /^[A-Za-z_-]+$/;
 
 /**
  * Credentials are replaced longest first, so that one that contains another is replaced whole. The shared
- * pattern redaction (URL passwords, bearer tokens, `key=value`) runs between the two groups.
+ * pattern redaction (`key=value` pairs, `Authorization: Bearer` headers, `--password <value>`, vendor token shapes)
+ * runs between the two groups. It does not recognize a URL password or a bare `Bearer` value; a configured
+ * URL's password is a known value (`urlPassword`), so only one the run never configured goes unmasked.
  */
 export function redactor(secrets: readonly string[]): Redactor {
   const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
@@ -294,11 +297,11 @@ function endsOutput(chunk: string): boolean {
  * pieces is in neither line. The last `longest - 1` characters of each output
  * channel (at least `MIN_OUTPUT_HOLD`, and more when a token that the patterns
  * recognize would otherwise be cut) are therefore held back until the next piece of the same channel shows
- * they do not start a credential. Other log lines and the other channel do not
- * show that, so they pass without releasing anything, except an event that ends
- * the output (a tool call, a result): what is held is written ahead of it, so
- * the transcript keeps its order, and only the end that could still become a
- * known credential stays held. `flush` writes what is left when the run ends.
+ * they do not start a credential. Other log lines do not show that, so they pass
+ * without releasing anything, except an event that ends the output (a tool call,
+ * a result) and a piece of the other channel: what is held is written ahead of
+ * it, so the transcript keeps its order, and only the end that could still become
+ * a known credential stays held. `flush` writes what is left when the run ends.
  */
 export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () => Promise<void> } {
   const deltas = new Map<string, Delta>();
@@ -306,8 +309,9 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
   const line = (fields: Record<string, unknown>, text: string) => log("stdout", `${JSON.stringify({ ...fields, text })}\n`);
   // The model's text before a tool call or a result is written before it, not after the run: the credential-length hold would otherwise keep all of a short message back.
   // Nothing continues the text, so only the end that is the start of a known credential stays held.
-  const release = async () => {
+  const release = async (except?: string) => {
     for (const channel of [...deltas.keys()]) {
+      if (channel === except) continue;
       // Read again each time: writing the previous channel's text waited, and a piece may have arrived meanwhile.
       const delta = deltas.get(channel);
       if (!delta || (!delta.held && !delta.skipping)) continue;
@@ -333,6 +337,8 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
         return log(stream, redactLine(chunk, redact));
       }
       const channel = String(delta.fields.channel);
+      // The other channel's held text came first: written ahead of this piece, so a thought is not shown after the answer that follows it.
+      await release(channel);
       const before = deltas.get(channel);
       const next = before?.skipping ? skipRun(delta.text) : { text: delta.text, skipping: false };
       // Held text stays raw: a pattern such as `token=` would mask the start of a credential that the next piece completes.

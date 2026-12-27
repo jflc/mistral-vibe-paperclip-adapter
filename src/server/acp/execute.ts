@@ -286,7 +286,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         signal: deadline.signal,
         onLog: hostLog.log,
         // The engine masks env values by key name only; a URL password under any other name would reach the host's record of the invocation.
-        ...(onMeta ? { onMeta: (meta: Parameters<typeof onMeta>[0]) => onMeta(redactDeep(meta, redact)) } : {}),
+        // The adapter type names the adapter, not a credential: a secret that is also a word in it (`mistral`) must not rename it.
+        ...(onMeta ? { onMeta: (meta: Parameters<typeof onMeta>[0]) => onMeta({ ...redactDeep(meta, redact), adapterType: meta.adapterType }) } : {}),
         // The agent is started as the leader of its own process group, but the
         // engine reports no group; without it the host can only signal the pid.
         ...(ctx.onSpawn && process.platform !== "win32"

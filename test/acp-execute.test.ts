@@ -295,8 +295,12 @@ test("titles are disabled and tool filters travel in the launch environment only
 });
 
 test("the agent process gets no host Paperclip credentials", async (t) => {
+  const hostBrokerToken = process.env.PAPERCLIP_GITHUB_BROKER_TOKEN;
   process.env.PAPERCLIP_GITHUB_BROKER_TOKEN = "host-broker-token";
-  t.after(() => delete process.env.PAPERCLIP_GITHUB_BROKER_TOKEN);
+  t.after(() => {
+    if (hostBrokerToken === undefined) delete process.env.PAPERCLIP_GITHUB_BROKER_TOKEN;
+    else process.env.PAPERCLIP_GITHUB_BROKER_TOKEN = hostBrokerToken;
+  });
   const harness = await makeAcpHarness(t);
   await runAcp(harness);
   const [spawned] = spawns(await fakeLog(harness));
@@ -735,6 +739,51 @@ test("pending credential text survives unrelated log lines and the other channel
     const joined = seen.map((line) => (line.startsWith('{"type":"acpx.text_delta"') ? (JSON.parse(line) as { text: string }).text : line)).join("");
     assert.ok(!joined.includes("456789xyz") && !joined.includes("abcdef123"), `${JSON.stringify(prefix)}: ${joined}`);
   }
+});
+
+test("text held on one channel is written before the other channel's text that follows it", async () => {
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor(["sk-split-credential-0123456789"]));
+  const delta = (text: string, channel: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel })}\n`;
+  for (let i = 0; i < 30; i += 1) await log("stdout", delta(`T${i} `.padEnd(100, "t"), "thought"));
+  for (let i = 0; i < 30; i += 1) await log("stdout", delta(`O${i} `.padEnd(100, "o"), "output"));
+  await log("stdout", `${JSON.stringify({ type: "acpx.result", summary: "done" })}\n`);
+  await flush();
+  const channels = seen.filter((line) => line.startsWith('{"type":"acpx.text_delta"')).map((line) => (JSON.parse(line) as { channel: string }).channel);
+  const firstOutput = channels.indexOf("output");
+  assert.ok(firstOutput > 0 && !channels.slice(firstOutput).includes("thought"), `the thought ends before the answer starts: ${channels.join(",")}`);
+  const thought = seen.filter((line) => line.includes('"channel":"thought"')).map((line) => (JSON.parse(line) as { text: string }).text).join("");
+  assert.equal(thought, Array.from({ length: 30 }, (_, i) => `T${i} `.padEnd(100, "t")).join(""), "nothing of the thought is lost or reordered");
+});
+
+test("a credential cut between a held thought and the answer is still redacted", async () => {
+  const secret = "abcdef123456789xyz";
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+  const delta = (text: string, channel: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel })}\n`;
+  await log("stdout", delta("thinking about abcdef123", "thought"));
+  await log("stdout", delta("answer", "output"));
+  await log("stdout", delta("456789xyz done", "thought"));
+  await flush();
+  const joined = seen.map((line) => (JSON.parse(line) as { text: string }).text).join("");
+  assert.ok(!joined.includes("456789xyz") && !joined.includes("abcdef123"), joined);
+});
+
+test("one line of a multi-line JSON credential is redacted inside a JSON log line", () => {
+  const secret = '{\n  "type": "service_account",\n  "private_key_id": "abcd1234efgh5678",\n  "client_email": "svc@proj.example"\n}';
+  const redact = redactor([secret]);
+  const line = `${JSON.stringify({ type: "acpx.tool_result", name: "bash", content: 'cat creds.json\n  "private_key_id": "abcd1234efgh5678",\n' })}\n`;
+  const out = redactLine(line, redact);
+  assert.ok(!out.includes("abcd1234efgh5678"), out);
+  assert.doesNotThrow(() => JSON.parse(out));
+});
+
+test("a secret that is also a word in the adapter type does not rename the adapter in the invocation record", async (t) => {
+  const harness = await makeAcpHarness(t, {}, { SOME_SECRET_TOKEN: "vibe" });
+  const { result, metas } = await runAcp(harness);
+  assert.equal(result.errorMessage ?? null, null);
+  assert.ok(metas.length > 0);
+  for (const meta of metas) assert.equal((meta as { adapterType: string }).adapterType, "mistral_vibe_local");
 });
 
 test("a short URL password is redacted too", () => {

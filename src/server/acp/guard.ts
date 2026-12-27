@@ -52,6 +52,8 @@ export interface AcpEvidence {
   agentVersion: string | null;
   /** Why setup was refused, when the guard refused it. */
   setupFailure: string | null;
+  /** The refusal is that Vibe did not answer (it exited or timed out), not that it rejected the policy. */
+  setupUnanswered: boolean;
   /** Set once a session was verified in this run. */
   verifiedSessionId: string | null;
   /** Vibe answered a resume of the requested id with "not found". */
@@ -82,6 +84,7 @@ export function createEvidence(): AcpEvidence {
   return {
     agentVersion: null,
     setupFailure: null,
+    setupUnanswered: false,
     verifiedSessionId: null,
     missingSessionId: null,
     sessionBusy: false,
@@ -100,6 +103,8 @@ export function createEvidence(): AcpEvidence {
 
 type Json = Record<string, unknown>;
 type Pending = { method: string; params: Json };
+/** Why a policy could not be applied: Vibe rejected it, or never answered (`unanswered`: it exited or timed out). */
+type EnforceFailure = { reason: string; unanswered: boolean };
 
 const MISSING_SESSION_CODE = -32602;
 const SESSION_BUSY_CODE = -31011;
@@ -231,7 +236,7 @@ export class AcpWireGuard {
   /** The agent exited: nothing pending will be answered. */
   close(): void {
     this.closed = true;
-    for (const waiter of this.guardRequests.values()) waiter({ error: { code: GUARD_ERROR_CODE, message: "Vibe exited" } });
+    for (const waiter of this.guardRequests.values()) waiter({ unanswered: true, error: { code: GUARD_ERROR_CODE, message: "Vibe exited" } });
     this.guardRequests.clear();
   }
 
@@ -285,8 +290,11 @@ export class AcpWireGuard {
     this.toClient(JSON.stringify(message));
   }
 
-  private refuse(id: unknown, reason: string): void {
-    this.evidence.setupFailure ??= reason;
+  private refuse(id: unknown, reason: string, unanswered = false): void {
+    if (this.evidence.setupFailure === null) {
+      this.evidence.setupFailure = reason;
+      this.evidence.setupUnanswered = unanswered;
+    }
     this.toClient(JSON.stringify({ jsonrpc: "2.0", id, error: { code: GUARD_ERROR_CODE, message: `[paperclip-guard] ${reason}` } }));
   }
 
@@ -351,7 +359,7 @@ export class AcpWireGuard {
     if (failure) {
       // A resume the guard itself refused did not prove the session gone either.
       this.markResumeUnverified(pending);
-      return this.refuse(message.id, failure);
+      return this.refuse(message.id, failure.reason, failure.unanswered);
     }
     const trust = record(record(result?._meta)?.workspace_trust)?.status;
     this.evidence.trustStatus = typeof trust === "string" ? trust : null;
@@ -359,13 +367,14 @@ export class AcpWireGuard {
     this.verified.add(sessionId);
     // An earlier agent process of this run (the engine retries a failed resume in a new one) may have been refused or found the session busy; a session that is verified now and can be prompted is what the run reports.
     this.evidence.setupFailure = null;
+    this.evidence.setupUnanswered = false;
     this.evidence.sessionBusy = false;
     this.settleResume();
     this.toClient(JSON.stringify(message));
   }
 
   /** Sets and reads back the policy. Returns why it failed, or null. */
-  private async enforce(sessionId: string): Promise<string | null> {
+  private async enforce(sessionId: string): Promise<EnforceFailure | null> {
     const { policy, evidence } = this;
     const steps: Array<{ configId: string; value: string; readBack: boolean }> = [
       { configId: "mode", value: policy.approvalMode, readBack: true },
@@ -376,11 +385,17 @@ export class AcpWireGuard {
     for (const step of steps) {
       const response = await this.guardRequest("session/set_config_option", { sessionId, configId: step.configId, value: step.value });
       const error = record(response.error);
-      if (error) return `Vibe rejected ${step.configId}=${step.value}: ${String(error.message ?? "error").slice(0, 200)}`;
+      if (error) {
+        const detail = String(error.message ?? "error").slice(0, 200);
+        // A Vibe that exited or did not answer in time rejected nothing: that is not a statement about the configuration.
+        return response.unanswered === true
+          ? { reason: `Vibe did not answer ${step.configId}=${step.value}: ${detail}`, unanswered: true }
+          : { reason: `Vibe rejected ${step.configId}=${step.value}: ${detail}`, unanswered: false };
+      }
       if (step.readBack) {
         const options = Array.isArray(record(response.result)?.configOptions) ? (record(response.result)!.configOptions as unknown[]) : [];
         const current = options.map(record).find((option) => option?.id === step.configId)?.currentValue;
-        if (current !== step.value) return `Vibe reports ${step.configId}=${String(current)} instead of ${step.value}`;
+        if (current !== step.value) return { reason: `Vibe reports ${step.configId}=${String(current)} instead of ${step.value}`, unanswered: false };
         if (step.configId === "mode") evidence.applied.mode = step.value;
         if (step.configId === "model") evidence.applied.model = step.value;
         if (step.configId === "thinking") evidence.applied.thinking = step.value;
@@ -394,10 +409,10 @@ export class AcpWireGuard {
   private guardRequest(method: string, params: Json): Promise<Json> {
     const id = `${GUARD_REQUEST_PREFIX}${++this.guardSeq}`;
     return new Promise((resolve) => {
-      if (this.closed) return resolve({ error: { code: GUARD_ERROR_CODE, message: "Vibe exited" } });
+      if (this.closed) return resolve({ unanswered: true, error: { code: GUARD_ERROR_CODE, message: "Vibe exited" } });
       const timer = setTimeout(() => {
         this.guardRequests.delete(JSON.stringify(id));
-        resolve({ error: { code: GUARD_ERROR_CODE, message: `${method} timed out` } });
+        resolve({ unanswered: true, error: { code: GUARD_ERROR_CODE, message: `${method} timed out` } });
       }, this.policy.requestTimeoutMs ?? 30_000);
       this.guardRequests.set(JSON.stringify(id), (response) => {
         clearTimeout(timer);

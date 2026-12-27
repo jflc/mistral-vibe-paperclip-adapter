@@ -64,7 +64,10 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   } else if (deadlineStopped) {
     Object.assign(out, { errorCode: "vibe_timeout", errorMessage: `Vibe timed out after ${config.timeoutSec} seconds`, errorFamily: null, timedOut: true });
   } else if (evidence.setupFailure) {
-    Object.assign(out, { exitCode: 1, errorCode: "vibe_acp_setup_refused", errorMessage: evidence.setupFailure, errorFamily: "configuration" });
+    // A Vibe that exited or stayed silent while the policy was applied refused nothing, so it is not reported as a configuration problem.
+    Object.assign(out, evidence.setupUnanswered
+      ? { exitCode: 1, errorCode: "vibe_acp_setup_unanswered", errorMessage: evidence.setupFailure, errorFamily: null }
+      : { exitCode: 1, errorCode: "vibe_acp_setup_refused", errorMessage: evidence.setupFailure, errorFamily: "configuration" });
   } else if (evidence.promptError) {
     const classified = classifyPromptError(evidence.promptError);
     Object.assign(out, { exitCode: 1 }, classified);
