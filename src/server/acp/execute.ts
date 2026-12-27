@@ -12,7 +12,7 @@ import { createEvidence, type AcpEvidence } from "./guard.js";
 import { guardedRuntimeFactory, loadCreateAcpRuntime } from "./launch.js";
 import { buildVibeLaunchEnv } from "./launch-env.js";
 import { ensurePrivateStateDir, isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
-import { redactDeep, redactor, secretValues } from "./redact.js";
+import { redactDeep, redactedLog, redactor, secretValues } from "./redact.js";
 import { mapAcpResult } from "./result.js";
 import { reapProcessGroups, type ReapReport } from "./reap.js";
 
@@ -160,6 +160,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
 
   const scope = { agentId: ctx.agent.id, companyId: ctx.agent.companyId };
   const config = readConfig(ctx.config, scope);
+  // A failure from here on can name config values, so their secrets are known now.
+  redaction.redact = redactor(secretValues(ctx.authToken, config));
   const settings = readAcpSettings(config, ctx.config, scope);
   const deadline = startDeadline(ctx.signal, config.timeoutSec);
   try {
@@ -192,6 +194,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     });
     const redact = redactor([...launch.secrets, ...secretValues(ctx.authToken, config)]);
     redaction.redact = redact;
+    const hostLog = redactedLog(ctx.onLog, redact);
     const createAcpRuntime = await loadCreateAcpRuntime();
     const hasMcp = mcpServers.length > 0;
     const { runtimeMcp: _runtimeMcp, ...base } = ctx;
@@ -249,7 +252,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         config: engineConfig(config, settings),
         runtime: { ...ctx.runtime, sessionParams: stored, sessionId: null },
         signal: deadline.signal,
-        onLog: (stream, chunk) => ctx.onLog(stream, redact(chunk)),
+        onLog: hostLog.log,
         // The engine masks env values by key name only; a URL password under any other name would reach the host's record of the invocation.
         ...(onMeta ? { onMeta: (meta: Parameters<typeof onMeta>[0]) => onMeta(redactDeep(meta, redact)) } : {}),
         // The agent is started as the leader of its own process group, but the
@@ -262,6 +265,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         const result = await executor(engineCtx);
         return { result, evidence, deadlineTimedOut: deadline.timedOut, hostCancelled: ctx.signal?.aborted === true };
       } finally {
+        await hostLog.flush().catch(() => {});
         await reapAgents();
       }
     };

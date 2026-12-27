@@ -116,8 +116,10 @@ test("the engine cannot change the mode or the limit after setup", () => {
   w.engine({ id: 5, method: "session/set_mode", params: { sessionId: "S1", modeId: "auto-approve" } });
   w.engine({ id: 6, method: "session/set_config_option", params: { sessionId: "S1", configId: "mode", value: "auto-approve" } });
   w.engine({ id: 7, method: "session/set_config_option", params: { sessionId: "S1", configId: "max_turns", value: "999" } });
+  w.engine({ id: 8, method: "session/set_config_option", params: { sessionId: "S1", configId: "model", value: "other" } });
+  w.engine({ id: 9, method: "session/set_config_option", params: { sessionId: "S1", configId: "thinking", value: "high" } });
   assert.equal(w.toAgent.length, 0);
-  assert.equal(w.toClient.filter((message) => /managed by the adapter/.test(message.error?.message)).length, 3);
+  assert.equal(w.toClient.filter((message) => /managed by the adapter/.test(message.error?.message)).length, 5);
 });
 
 test("only Vibe's own 'not found' for the requested id is evidence that a session is gone", async () => {

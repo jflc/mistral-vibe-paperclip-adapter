@@ -58,3 +58,59 @@ export function redactor(secrets: readonly string[]): Redactor {
   return Object.assign(redact, { longest: values[0]?.length ?? 0 });
 }
 
+
+type Log = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+
+interface Delta {
+  fields: Record<string, unknown>;
+  held: string;
+}
+
+/**
+ * Redacts what goes to the host's log. The engine writes each piece of model
+ * output as its own JSON line, so a credential the model spells out in two
+ * pieces is in neither line. The last `longest - 1` characters of each output
+ * channel are therefore held back until the next piece or another log line
+ * (which keeps the order) shows they do not start a credential; `flush` writes
+ * what is left when the run ends.
+ */
+export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () => Promise<void> } {
+  const deltas = new Map<string, Delta>();
+  const keepLength = Math.max(0, redact.longest - 1);
+  const line = (fields: Record<string, unknown>, text: string) => log("stdout", `${JSON.stringify({ ...fields, text })}\n`);
+
+  const flush = async (except?: string) => {
+    for (const [channel, delta] of [...deltas]) {
+      if (channel === except) continue;
+      deltas.delete(channel);
+      if (delta.held) await line(delta.fields, delta.held);
+    }
+  };
+
+  return {
+    flush: () => flush(),
+    log: async (stream, chunk) => {
+      const delta = stream === "stdout" ? parseDelta(chunk) : null;
+      if (!delta) {
+        await flush();
+        return log(stream, redact(chunk));
+      }
+      const channel = String(delta.fields.channel);
+      await flush(channel);
+      const cleaned = redact((deltas.get(channel)?.held ?? "") + delta.text);
+      const keep = Math.min(cleaned.length, keepLength);
+      deltas.set(channel, { fields: delta.fields, held: cleaned.slice(cleaned.length - keep) });
+      const out = cleaned.slice(0, cleaned.length - keep);
+      if (out) await line(delta.fields, out);
+    },
+  };
+}
+
+function parseDelta(chunk: string): { fields: Record<string, unknown>; text: string } | null {
+  try {
+    const { text, ...fields } = JSON.parse(chunk) as Record<string, unknown>;
+    return fields.type === "acpx.text_delta" && typeof text === "string" && chunk.indexOf("\n") === chunk.length - 1 ? { fields, text } : null;
+  } catch {
+    return null;
+  }
+}

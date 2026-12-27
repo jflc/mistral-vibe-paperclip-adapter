@@ -180,7 +180,7 @@ export class AcpWireGuard {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: "[paperclip-guard] refusing a fresh session: the resume failed without proof that the session is gone" });
     }
     // The engine has no business changing what the guard verified.
-    if (method === "session/set_mode" || (method === "session/set_config_option" && ["mode", "max_turns"].includes(String(params?.configId)))) {
+    if (method === "session/set_mode" || (method === "session/set_config_option" && ["mode", "max_turns", "model", "thinking"].includes(String(params?.configId)))) {
       return this.replyToClient(id, { code: GUARD_ERROR_CODE, message: `[paperclip-guard] ${method} is managed by the adapter` });
     }
     this.forwardToAgent(line);

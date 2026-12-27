@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { redactor } from "../src/server/acp/redact.js";
+import { redactedLog, redactor } from "../src/server/acp/redact.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
 import { fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
 
@@ -23,10 +23,12 @@ async function filesContaining(dir: string, needle: string): Promise<string[]> {
 async function pidAlive(pid: number): Promise<boolean> {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  // A killed process that nobody has waited for (when pid 1 does not reap) still answers signal 0, but it is gone.
+  const state = await fs.readFile(`/proc/${pid}/stat`, "utf8").then((stat) => stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3), () => "");
+  return state !== "Z";
 }
 
 test("a fresh run applies and reads back the policy before the prompt is forwarded", async (t) => {
@@ -452,4 +454,30 @@ test("a skill-sync queue wait ends at the run's deadline", async (t) => {
   // The holder never lets go during the run, so a wait that ignored the deadline would not end at all; the bound only has to survive a loaded machine.
   assert.ok(Date.now() - started < 10_000, `ended after ${Date.now() - started} ms`);
   assert.equal((await fakeLog(harness)).filter((entry) => entry.ev === "spawn").length, 0);
+});
+
+test("a credential the model spells out in two output pieces is redacted in the host log", async () => {
+  const secret = "sk-split-credential-0123456789";
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([secret]));
+  const delta = (text: string, channel = "output") => `${JSON.stringify({ type: "acpx.text_delta", text, channel })}\n`;
+  await log("stdout", delta("the key is sk-split-cred"));
+  await log("stdout", delta("ential-0123456789 and more"));
+  await log("stdout", delta("thinking", "thought"));
+  await log("stdout", "[paperclip] plain line\n");
+  await log("stdout", delta("tail sk-split-"));
+  await flush();
+  const text = (line: string) => (line.startsWith("{") ? (JSON.parse(line) as { text: string }).text : line);
+  const joined = seen.map(text).join("");
+  assert.ok(!joined.includes("sk-split-c"), joined);
+  assert.match(joined, /the key is \[redacted\] and more/);
+  assert.ok(joined.endsWith("tail sk-split-"), "a tail that never became a credential is still written, in order");
+  assert.ok(joined.indexOf("thinking") < joined.indexOf("[paperclip] plain line"));
+});
+
+test("a setup failure after the config is read keeps the config's secrets out of its message", async (t) => {
+  const harness = await makeAcpHarness(t, { cwd: "/proc/nope/hunter2hunter2" }, { DB_URL: "postgres://user:hunter2hunter2@db.local/app" });
+  const { result } = await runAcp(harness);
+  assert.ok(result.errorMessage, "the run fails in setup");
+  assert.ok(!JSON.stringify(result).includes("hunter2hunter2"), JSON.stringify(result));
 });

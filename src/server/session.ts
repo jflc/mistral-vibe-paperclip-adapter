@@ -48,6 +48,7 @@ export const sessionCodec = {
     const session = parseSessionParams(raw);
     return session ? { ...session } : parseAcpSessionParams(raw);
   },
+  // Both directions validate the same way (as the upstream codec's serialize does), so a value that cannot be read back is never stored.
   serialize(params) {
     const session = parseSessionParams(params);
     return session ? { ...session } : parseAcpSessionParams(params);
