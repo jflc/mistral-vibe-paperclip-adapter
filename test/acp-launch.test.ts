@@ -40,7 +40,7 @@ test("a credential cut by the length limit of an unterminated line is still reda
   const text = await output;
   assert.ok(!text.includes("SECRET"), "no part of the credential got through");
   assert.ok(text.includes("[redacted]"));
-  assert.ok(text.endsWith("tail\n"));
+  assert.ok(text.endsWith("\n"), "the line still ends (what shares a run with a masked credential is masked with it)");
 });
 
 test("a credential longer than the retained tail is redacted when the line limit falls inside it", async () => {

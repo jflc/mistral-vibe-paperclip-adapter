@@ -7,8 +7,6 @@ import type { VibeAdapterConfig } from "../config.js";
 /** Removes credentials from text. `longest` is the length of the longest credential it knows, which bounds what a stream must hold back. */
 export type Redactor = ((text: string) => string) & {
   longest: number;
-  /** Only the exact secret values, none of the shared patterns: for text that is still being assembled. */
-  exact: (text: string) => string;
   /** How many trailing characters of `text` are the start of a known credential, so that more text could still complete one. */
   pending: (text: string) => number;
 };
@@ -81,14 +79,23 @@ function secretForms(secret: string): string[] {
 const MIN_SECRET_LENGTH = 4;
 
 /**
- * Exact secret values first, longest first so a secret that contains another
- * is replaced whole, then the shared pattern redaction (URL passwords, bearer
- * tokens, `key=value`).
+ * Values that a pattern's value would end inside: whitespace, a quote or a backslash. Such a value is
+ * replaced before the patterns run, or a pattern would mask its first words and leave the rest. Any other
+ * value is replaced after them: it cannot be split, and it may itself be a keyword of a pattern
+ * (`password`, `Bearer`) that must still be there for the pattern to mask the value after it.
+ */
+const SPLITTABLE = /[\s"'`\\]/;
+
+/**
+ * Credentials are replaced longest first, so that one that contains another is replaced whole. The shared
+ * pattern redaction (URL passwords, bearer tokens, `key=value`) runs between the two groups.
  */
 export function redactor(secrets: readonly string[]): Redactor {
   const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
-  const exact = (text: string) => values.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
-  const redact = (text: string) => redactDiagnosticText(exact(text));
+  const replace = (list: readonly string[]) => (text: string) => list.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
+  const before = replace(values.filter((value) => SPLITTABLE.test(value)));
+  const after = replace(values.filter((value) => !SPLITTABLE.test(value)));
+  const redact = (text: string) => after(redactDiagnosticText(before(text)));
   const pending = (text: string) => {
     let kept = 0;
     for (const value of values) {
@@ -102,7 +109,7 @@ export function redactor(secrets: readonly string[]): Redactor {
     return kept;
   };
   // A stream that holds text back needs to know how much of a credential can still be pending.
-  return Object.assign(redact, { longest: values[0]?.length ?? 0, exact, pending });
+  return Object.assign(redact, { longest: values[0]?.length ?? 0, pending });
 }
 
 /** How far past the held window a cut may move back to keep a pattern-matched credential whole. */
@@ -296,8 +303,8 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
       const channel = String(delta.fields.channel);
       const before = deltas.get(channel);
       const next = before?.skipping ? skipRun(delta.text) : { text: delta.text, skipping: false };
-      // Held text stays raw. A pattern such as `token=` would mask the start of a credential that the next piece completes, and exact matching could then no longer find it.
-      const settled = settle(redact.exact((before?.held ?? "") + next.text), keepLength, redact);
+      // Held text stays raw: a pattern such as `token=` would mask the start of a credential that the next piece completes.
+      const settled = settle((before?.held ?? "") + next.text, keepLength, redact);
       deltas.set(channel, { fields: delta.fields, held: settled.held, skipping: next.skipping || settled.skipping });
       if (settled.out) await line(delta.fields, settled.out);
     },

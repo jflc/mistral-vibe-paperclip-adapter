@@ -91,13 +91,11 @@ export function redactChildStderr(child: ReturnType<typeof spawn>, redact: Guard
       rest = rest.slice(end + 1);
     }
     if (rest.length > limit) {
-      // Known credentials inside the held text are replaced whole first, and the
-      // tail a later chunk can still complete stays raw: a pattern (`token=`, a
-      // key's first characters) would mask the start of a credential whose rest
+      // The tail a later chunk can still complete stays raw: a pattern (`token=`,
+      // a key's first characters) would mask the start of a credential whose rest
       // has yet to arrive, and the rest would then be written unmasked. The cut
       // keeps a token that the patterns recognize whole on one side of it.
-      const raw = redact.exact(rest);
-      const settled = settle(raw, keepLength, redact);
+      const settled = settle(rest, keepLength, redact);
       clean.write(settled.out);
       rest = settled.held;
       skipping = skipping || settled.skipping;

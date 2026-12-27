@@ -511,7 +511,7 @@ test("a credential the model spells out in two output pieces is redacted in the 
   const joined = seen.map(text).join("");
   const output = seen.filter((line) => line.includes('"channel":"output"')).map(text).join("");
   assert.ok(!joined.includes("sk-split-c"), joined);
-  assert.match(output, /^the key is \[redacted\] and more.*tail sk-split-$/s, output);
+  assert.match(output, /^the key is (?:\[redacted\]|\*\*\*REDACTED\*\*\*) and more.*tail sk-split-$/s, output);
   assert.ok(joined.includes("thinking") && joined.includes("[paperclip] plain line"));
 });
 
@@ -527,7 +527,7 @@ test("a credential the model spells out around a status line is still redacted i
   const joined = seen.map((line) => (line.startsWith('{"type":"acpx.text_delta"') ? (JSON.parse(line) as { text: string }).text : line)).join("");
   assert.ok(!joined.includes("sk-split-c"), joined);
   assert.ok(!joined.includes("ential-0123456789"), joined);
-  assert.match(joined, /the key is \[redacted\] and more/);
+  assert.match(joined, /the key is (?:\[redacted\]|\*\*\*REDACTED\*\*\*) and more/);
   assert.ok(seen.some((line) => line.includes('"acpx.status"')), "the status line itself is still written");
 });
 
@@ -718,7 +718,7 @@ test("the start of a credential stays held across a tool call and is still redac
   await flush();
   const joined = seen.filter((line) => line.startsWith('{"type":"acpx.text_delta"')).map((line) => (JSON.parse(line) as { text: string }).text).join("");
   assert.ok(!joined.includes("sk-split-c") && !joined.includes("ential-0123456789"), joined);
-  assert.equal(joined, "the key is [redacted] and more");
+  assert.match(joined, /^the key is (?:\[redacted\]|\*\*\*REDACTED\*\*\*) and more$/);
   assert.ok(seen.findIndex((line) => line.includes("the key is ")) < seen.findIndex((line) => line.includes("acpx.tool_call")), "the text before the tool call is written first");
 });
 
@@ -813,4 +813,26 @@ test("stored ACP params without a session id do not let the engine reopen its ow
   assert.notEqual(sessionIdOf(second.result), sessionIdOf(first.result), "a fresh session, not the record the engine still holds");
   const methods = (await fakeLog(harness)).filter((entry) => entry.ev === "rpc").map((entry) => String(entry.method));
   assert.equal(methods.filter((method) => method === "session/resume" || method === "session/load").length, 0, "nothing was reopened");
+});
+
+test("a known value that is also a pattern keyword does not expose the value after it", async () => {
+  const cases: Array<[string, string, string]> = [
+    ["password", "mysql --password samplePrivateValue999 -h db", "samplePrivateValue999"],
+    ["Bearer", "Authorization: Bearer abcdefghijklmnop123456", "abcdefghijklmnop123456"],
+  ];
+  for (const [known, text, value] of cases) {
+    for (const split of [false, true]) {
+      const seen: string[] = [];
+      const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor([known]));
+      const delta = (part: string) => `${JSON.stringify({ type: "acpx.text_delta", text: part, channel: "output" })}\n`;
+      const at = text.indexOf(value) + 5;
+      for (const part of split ? [text.slice(0, at), text.slice(at)] : [text]) await log("stdout", delta(part));
+      await log("stdout", `${JSON.stringify({ type: "acpx.tool_call", name: "t" })}\n`);
+      await flush();
+      const joined = seen.filter((line) => line.startsWith('{"type":"acpx.text_delta"')).map((line) => (JSON.parse(line) as { text: string }).text).join("");
+      assert.ok(!joined.includes(value.slice(5)) && !joined.includes(value.slice(0, 8)), `${known} split=${split}: ${joined}`);
+    }
+  }
+  const redact = redactor(["password"]);
+  assert.ok(!redact("mysql --password samplePrivateValue999 -h db").includes("samplePrivateValue999"));
 });
