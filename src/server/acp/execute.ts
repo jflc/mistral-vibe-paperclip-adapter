@@ -233,7 +233,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     const hasMcp = mcpServers.length > 0;
     // The engine runs in the directory `context.paperclipWorkspace` names, whatever `cwd` it is configured with. This
     // adapter validates and runs in `config.cwd`, as the CLI engine does, so the host's workspace hints are not handed over.
-    const { runtimeMcp: _runtimeMcp, context: hostContext, ...base } = ctx;
+    // The host's cancellation opt-in was made once, above: the engine would repeat it for every attempt it runs.
+    const { runtimeMcp: _runtimeMcp, onCancellationReady: _cancellationReady, context: hostContext, ...base } = ctx;
     const { paperclipWorkspace: _workspace, paperclipWorkspaces: _workspaces, ...context } = hostContext;
 
     const agentGroups = new Set<number>();

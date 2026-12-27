@@ -43,6 +43,14 @@ test("a fresh run applies and reads back the policy before the prompt is forward
   assert.equal(result.billingType, "metered_api");
 });
 
+test("the host's cancellation opt-in is made once per run, not again by the engine for each attempt", async (t) => {
+  const harness = await makeAcpHarness(t);
+  let calls = 0;
+  const { result } = await runAcp(harness, { onCancellationReady: async () => void (calls += 1) });
+  assert.equal(result.errorMessage ?? null, null);
+  assert.equal(calls, 1);
+});
+
 test("a resumed session gets the delta prompt, a fresh one the full prompt and handoff", async (t) => {
   const harness = await makeAcpHarness(t, { promptTemplate: "" });
   const context = { paperclipSessionHandoffMarkdown: "HANDOFF-MARKER", paperclipWake: { reason: "issue_assigned", issue: { id: "i1", identifier: "T-1", title: "Title", status: "todo" }, commentIds: [], latestCommentId: null, comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, truncated: false, fallbackFetchNeeded: false } };

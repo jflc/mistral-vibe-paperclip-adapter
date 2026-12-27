@@ -282,6 +282,18 @@ test("permission requests are counted and forwarded untouched, and non-JSON line
   assert.deepEqual(w.toClient[1], { raw: "not json" });
 });
 
+test("a line that arrives in many chunks is delivered once, whole, with the lines around it", () => {
+  const lines: string[] = [];
+  const splitter = new LineSplitter((line) => lines.push(line));
+  const long = "x".repeat(10_000);
+  splitter.push("first\nsec");
+  for (let i = 0; i < long.length; i += 7) splitter.push(long.slice(i, i + 7));
+  splitter.push("\n\n  \nthird\nfourth");
+  assert.deepEqual(lines, ["first", `sec${long}`, "third"]);
+  splitter.push("\n");
+  assert.deepEqual(lines.at(-1), "fourth");
+});
+
 test("a character cut by a chunk boundary is decoded whole", () => {
   const lines: string[] = [];
   const splitter = new LineSplitter((line) => lines.push(line));
@@ -358,6 +370,22 @@ test("an answered resume settles it: proof the session is gone allows a fresh on
   const retry = wire({}, evidence);
   retry.engine({ id: 1, method: "session/new", params: { cwd: "/w" } });
   assert.equal(retry.toAgent.at(-1)?.method, "session/new");
+});
+
+test("proof from a later agent process that the session is gone settles what an earlier process left unproven", () => {
+  const evidence = createEvidence();
+  const first = wire({}, evidence);
+  first.engine({ id: 2, method: "session/resume", params: { sessionId: "S1", cwd: "/w" } });
+  first.agent({ id: 2, error: { code: -32602, message: "Session not found" } });
+  assert.equal(evidence.resumeFailedUnverified, true, "a missing-session error that names no session is no proof");
+  const retry = wire({}, evidence);
+  retry.engine({ id: 2, method: "session/resume", params: { sessionId: "S1", cwd: "/w" } });
+  assert.equal(evidence.resumeFailedUnverified, true, "unanswered until Vibe settles it");
+  retry.agent({ id: 2, error: { code: -32602, message: "Session not found: S1", data: { session_id: "S1" } } });
+  assert.equal(evidence.missingSessionId, "S1");
+  assert.equal(evidence.resumeFailedUnverified, false);
+  retry.engine({ id: 3, method: "session/new", params: { cwd: "/w" } });
+  assert.equal(retry.toAgent.at(-1)?.method, "session/new", "the proof allows a fresh session");
 });
 
 test("a resume Vibe opened is not left unproven once its policy is verified", async () => {

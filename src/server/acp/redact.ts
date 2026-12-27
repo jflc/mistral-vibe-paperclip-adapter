@@ -103,19 +103,21 @@ function masksFollowing(word: string): boolean {
   );
 }
 
+/** Keywords the patterns know are short; a longer tail is not searched for, so the search stays cheap for a long credential. */
+const MIN_TAIL_LENGTH = 3;
+const MAX_TAIL_LENGTH = 24;
+
 /**
  * The shortest end of a credential that the shared patterns treat as a keyword after the rest of it is replaced
  * (`token`, `credentials`, whatever the patterns know), found by asking them rather than by a list.
  */
 function keywordTail(value: string): string | undefined {
-  for (let length = MIN_TAIL_LENGTH; length < value.length; length += 1) {
+  for (let length = MIN_TAIL_LENGTH; length < value.length && length <= MAX_TAIL_LENGTH; length += 1) {
     const tail = value.slice(value.length - length);
     if (masksFollowing(`\u0001${tail}`)) return tail;
   }
   return undefined;
 }
-
-const MIN_TAIL_LENGTH = 3;
 
 /**
  * Credentials are replaced longest first, so that one that contains another is replaced whole. The shared

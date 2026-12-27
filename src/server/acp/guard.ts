@@ -134,13 +134,17 @@ export class LineSplitter {
   private readonly decoder = new StringDecoder("utf8");
   constructor(private readonly onLine: (line: string) => void) {}
   push(chunk: Buffer | string): void {
-    this.rest += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    // Only the new text is searched: a long line that arrives in many chunks would otherwise be rescanned from its start each time.
+    const text = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    let start = 0;
     let index: number;
-    while ((index = this.rest.indexOf("\n")) >= 0) {
-      const line = this.rest.slice(0, index);
-      this.rest = this.rest.slice(index + 1);
+    while ((index = text.indexOf("\n", start)) >= 0) {
+      const line = this.rest + text.slice(start, index);
+      this.rest = "";
+      start = index + 1;
       if (line.trim()) this.onLine(line);
     }
+    this.rest += text.slice(start);
   }
 }
 
@@ -332,7 +336,8 @@ export class AcpWireGuard {
    * the session may still exist, so the flag is set up front, not on a failure.
    */
   private holdResume(): void {
-    if (this.evidence.resumeFailedUnverified) return;
+    // Also when an earlier agent process left the flag set: this process's own answer (proof the session is gone, or a
+    // session that was opened and verified) must be able to settle it, and a failure without proof sets it again.
     this.evidence.resumeFailedUnverified = true;
     this.resumePending = true;
   }

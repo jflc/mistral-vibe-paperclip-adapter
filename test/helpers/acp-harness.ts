@@ -69,6 +69,7 @@ export interface RunOptions {
   mcpServers?: Array<{ name: string; url: string; token: string; connectionId: string }>;
   context?: Record<string, unknown>;
   onSpawn?: (pid: number, meta: { pid: number; processGroupId: number | null }) => void;
+  onCancellationReady?: () => Promise<void>;
 }
 
 export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Promise<{ result: AdapterExecutionResult; logs: string[]; metas: unknown[] }> {
@@ -83,7 +84,7 @@ export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Pro
     authToken: options.authToken ?? "paperclip-run-jwt-1",
     ...(options.agentIdentity ? { agentIdentity: options.agentIdentity } : {}),
     signal: options.signal,
-    onCancellationReady: async () => {},
+    onCancellationReady: options.onCancellationReady ?? (async () => {}),
     onLog: async (_stream: string, chunk: string) => {
       logs.push(chunk);
     },
