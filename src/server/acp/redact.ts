@@ -109,21 +109,37 @@ export function redactor(secrets: readonly string[]): Redactor {
   const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
   const keywords = new Set(values.filter(actsAsKeyword));
   const replace = (list: readonly string[]) => (text: string) => list.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
+  // A keyword-like value that is more than a keyword (`ghp_…-privateSuffix-token`) is a credential whose last word is
+  // a keyword. The patterns would cut it at the `-` and leave its end, so it is swapped for a marker that keeps only that
+  // last word, which still lets the patterns mask what follows it, and the marker is replaced once the patterns have run.
+  const tails = new Map<string, string>();
+  for (const value of keywords) {
+    const lower = value.toLowerCase();
+    const tail = KEYWORDS.filter((keyword) => lower.endsWith(keyword) && lower.length > keyword.length).sort((a, b) => b.length - a.length)[0];
+    if (tail) tails.set(value, value.slice(value.length - tail.length));
+  }
   const plain = values.filter((value) => !keywords.has(value));
-  // A keyword-like value that holds a shorter known value (`hunter2` in `hunter2-prod-token`) would be cut by that value's
+  // A keyword-like value that holds a shorter known value (`hunter2` in `hunter2-prod`) would be cut by that value's
   // replacement, and `after` would no longer match the rest of it. It is swapped for a marker in its place in the
   // longest-first order, so a longer plain value that holds it is still replaced whole, and put back once the plain values are gone.
-  const sheltered = values.filter((value) => keywords.has(value) && plain.some((other) => value.includes(other)));
-  const steps = values.filter((value) => !keywords.has(value) || sheltered.includes(value));
+  const sheltered = values.filter((value) => keywords.has(value) && !tails.has(value) && plain.some((other) => value.includes(other)));
+  const marked = [...tails.keys()];
+  const steps = values.filter((value) => !keywords.has(value) || sheltered.includes(value) || tails.has(value));
   const marker = (index: number) => `\u0000${index}\u0000`;
-  const before = sheltered.length === 0
+  const tailMarker = (value: string) => `\u0001${marked.indexOf(value)}\u0001`;
+  const before = sheltered.length === 0 && marked.length === 0
     ? replace(plain)
     : (text: string) => {
-      const swapped = steps.reduce((acc, value) => acc.split(value).join(keywords.has(value) ? marker(sheltered.indexOf(value)) : "[redacted]"), text);
+      const swapped = steps.reduce((acc, value) => {
+        const tail = tails.get(value);
+        const swap = tail !== undefined ? tailMarker(value) + tail : keywords.has(value) ? marker(sheltered.indexOf(value)) : "[redacted]";
+        return acc.split(value).join(swap);
+      }, text);
       return sheltered.reduce((acc, value, index) => acc.split(marker(index)).join(value), swapped);
     };
-  const after = replace(values.filter((value) => keywords.has(value)));
-  const redact = (text: string) => after(redactDiagnosticText(before(text)));
+  const unmark = (text: string) => marked.reduce((acc, value) => acc.split(tailMarker(value) + tails.get(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), text);
+  const after = replace(values.filter((value) => keywords.has(value) && !tails.has(value)));
+  const redact = (text: string) => unmark(after(redactDiagnosticText(before(text))));
   const pending = (text: string) => {
     let kept = 0;
     for (const value of values) {

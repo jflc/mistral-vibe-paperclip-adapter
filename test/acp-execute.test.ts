@@ -982,6 +982,30 @@ test("a known credential that a pattern stops at a hyphen or underscore is repla
   }
 });
 
+test("a vendor-shaped credential that ends in a keyword is replaced whole, at every split, and a following value stays masked", async () => {
+  for (const word of ["token", "secret", "password", "Token"]) {
+    const secret = `ghp_abcdefghijklmnop-privateSuffix-${word}`;
+    const redact = redactor(secretValues([], { env: { API_TOKEN: secret } }));
+    for (const text of [secret, `x ${secret}=followingValue1234567`, `${secret}: followingValue1234567`]) {
+      const out = redact(text);
+      assert.ok(!out.includes("privateSuffix") && !out.includes("abcdefghijklmnop"), `${word}: ${out}`);
+    }
+    assert.ok(!redact(`x ${secret}=followingValue1234567`).includes("followingValue1234567"));
+    const line = redactLine(JSON.stringify({ type: "acpx.tool_call", input: secret }), redact);
+    assert.ok(!line.includes("privateSuffix") && !line.includes("abcdefghijklmnop"), line);
+    for (let at = 1; at < secret.length; at += 1) {
+      const seen: string[] = [];
+      const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redact);
+      const delta = (part: string) => `${JSON.stringify({ type: "acpx.text_delta", text: part, channel: "output" })}\n`;
+      await log("stdout", delta(secret.slice(0, at)));
+      await log("stdout", delta(secret.slice(at)));
+      await flush();
+      const joined = seen.map((entry) => (JSON.parse(entry) as { text: string }).text).join("");
+      assert.ok(!joined.includes("privateSuffix") && !joined.includes("abcdefghijklmnop"), `${word} split ${at}: ${joined}`);
+    }
+  }
+});
+
 test("keyword-like known values are still replaced after the patterns", () => {
   for (const [known, text, value] of [["Bearer", "Authorization: Bearer abcdefghijklmnop123456", "abcdefghijklmnop123456"], ["pass", "mysql --password samplePrivateValue999", "samplePrivateValue999"], ["password", "mysql --password samplePrivateValue999", "samplePrivateValue999"]] as const) {
     assert.ok(!redactor([known])(text).includes(value), known);
