@@ -79,13 +79,25 @@ function secretForms(secret: string): string[] {
 /** Shorter values are not treated as secrets: replacing them would shred the text around them. */
 const MIN_SECRET_LENGTH = 4;
 
+/** A value no pattern or credential matches, put after a candidate keyword to see whether the patterns mask what follows it. */
+const PROBE = "zQ9xW3vB7nM2kL5pT8";
+
+/** Words the patterns key on. A known value inside one of them (`pass`, `word`) would break the keyword if replaced first. */
+const KEYWORDS = ["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "authorization", "bearer", "credential", "private_key"];
+
 /**
- * A value made only of letters, `_` and `-` can be a keyword of a pattern (`password`, `Bearer`, `x-api-key`), and
- * must still be there for the pattern to mask the value after it, so it is replaced after the patterns. Any other
- * value is a credential and is replaced before them: a pattern's value ends at whitespace, a quote, a backslash
- * or a character such as `.`, and a pattern that ran first would mask only the start of such a credential.
+ * Whether a known value acts as a keyword of the shared patterns (`password`, `Bearer`, `x-api-key`): the patterns
+ * mask a value that follows it. Such a value must still be there for the pattern to mask what follows, so it is
+ * replaced after the patterns. Any other value is a credential, replaced before them: a pattern's value ends at
+ * whitespace, a quote, a backslash, a `.` or a `-`, and a pattern that ran first would mask only the start of it.
  */
-const PLAIN_WORD = /^[A-Za-z_-]+$/;
+function actsAsKeyword(value: string): boolean {
+  const lower = value.toLowerCase();
+  if (KEYWORDS.some((keyword) => keyword.includes(lower))) return true;
+  return [`${value} ${PROBE}`, `${value}=${PROBE}`, `${value}: ${PROBE}`, `--${value} ${PROBE}`, `"${value}":"${PROBE}"`, `Authorization: ${value} ${PROBE}`].some(
+    (probe) => !redactDiagnosticText(probe).includes(PROBE),
+  );
+}
 
 /**
  * Credentials are replaced longest first, so that one that contains another is replaced whole. The shared
@@ -95,9 +107,10 @@ const PLAIN_WORD = /^[A-Za-z_-]+$/;
  */
 export function redactor(secrets: readonly string[]): Redactor {
   const values = [...new Set(secrets.flatMap(secretForms))].filter((value) => value.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
+  const keywords = new Set(values.filter(actsAsKeyword));
   const replace = (list: readonly string[]) => (text: string) => list.reduce((acc, value) => acc.split(value).join("[redacted]"), text);
-  const before = replace(values.filter((value) => !PLAIN_WORD.test(value)));
-  const after = replace(values.filter((value) => PLAIN_WORD.test(value)));
+  const before = replace(values.filter((value) => !keywords.has(value)));
+  const after = replace(values.filter((value) => keywords.has(value)));
   const redact = (text: string) => after(redactDiagnosticText(before(text)));
   const pending = (text: string) => {
     let kept = 0;
