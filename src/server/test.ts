@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
@@ -45,7 +46,19 @@ async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<t
   }
   // Host defaults first: a PATH or HOME the agent configures is what its run uses, so it decides where the command is found.
   const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...config.env };
-  if (config.vibeHome) env.VIBE_HOME = config.vibeHome;
+  // The probe starts the real agent, and Vibe writes its log, history and trust list into its home as it starts. A diagnostic
+  // must not create a home: with no agent known there is none to resolve (and the host's own `~/.vibe` is no one's to use),
+  // and a dedicated home that does not exist yet is created, private, by the first run. The probe gets a throwaway one then.
+  const probeHome = config.vibeHome && !(config.dedicatedHome && !(await pathExists(config.vibeHome))) ? null : await fs.mkdtemp(path.join(os.tmpdir(), "vibe-acp-probe-"));
+  env.VIBE_HOME = probeHome ?? config.vibeHome;
+  try {
+    return await probeAcp(checks, config, support, env);
+  } finally {
+    if (probeHome) await fs.rm(probeHome, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function probeAcp(checks: AdapterEnvironmentCheck[], config: ReturnType<typeof readConfig>, support: ReturnType<typeof checkAcpSupport>, env: Record<string, string>): Promise<AdapterEnvironmentCheck[]> {
   try {
     await ensureCommandResolvable(support.acpCommand, config.cwd, env);
   } catch (error) {

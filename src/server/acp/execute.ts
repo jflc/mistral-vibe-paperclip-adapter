@@ -262,7 +262,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
             maxTurns: config.maxTurns,
             requiresMcp: hasMcp,
             isSupportedVersion: isSupportedVibeAcpVersion,
-            refuseResume: stored === null,
+            // Params without a session id (nothing to resume by) are as good as none: the engine's own record must not be reopened for them.
+            refuseResume: typeof stored?.acpSessionId !== "string",
             // Paperclip's session is the only one that may be reopened: the engine's own record of a run under another configuration is not.
             ...(typeof stored?.acpSessionId === "string" ? { resumeOnly: stored.acpSessionId } : {}),
           },

@@ -125,3 +125,21 @@ test("a long run of characters with no whitespace before a pattern-recognized to
   assert.ok(!text.includes("AAAAAAAAAA"), "the token is not written");
   assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started} ms`);
 });
+
+test("a value that follows a keyword is not written when only the keyword had to be masked in a long stderr line", async () => {
+  const value = "n2L2NJ4m04qRGjZfWCT355fVrHvHx8zR";
+  for (const shape of [`=Authorization: Bearer ${value}`, `=--password ${value}`, `"password": "${value}"`]) {
+    // The run that holds the keyword has no whitespace for far longer than a cut may move back, so it cannot be cut at a word boundary.
+    for (const offset of [0, 5, 11]) {
+      const { source, output } = redactedStderr();
+      const line = `${"x".repeat(STDERR_PARTIAL_LIMIT + 2_000)}${shape}${" tail".repeat(600)}`;
+      // The cut (1,024 characters before the end of what has arrived) falls inside the keyword.
+      const arrived = STDERR_PARTIAL_LIMIT + 2_000 + offset + 1_024;
+      source.write(line.slice(0, arrived));
+      source.write(`${line.slice(arrived)}\n`);
+      source.end();
+      const text = await output;
+      assert.ok(!text.includes(value.slice(0, 12)), `${shape} at ${offset}: ${text.slice(STDERR_PARTIAL_LIMIT, STDERR_PARTIAL_LIMIT + 200)}`);
+    }
+  }
+});

@@ -761,3 +761,56 @@ test("a pattern-recognized token is not split by a pending credential prefix whe
     for (const part of ["ghp_abcdefgh", "ijklmnopqrstuvwxyz", "abcdefghijkl", "0123456789"]) assert.ok(!joined.includes(part), `${part}: ${joined}`);
   }
 });
+
+/** Streams `text` through the log redaction in small pieces, as the engine writes model output, and returns what was written. */
+async function streamed(text: string, secrets: string[], piece = 3): Promise<string> {
+  const seen: string[] = [];
+  const { log, flush } = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor(secrets));
+  for (let i = 0; i < text.length; i += piece) {
+    await log("stdout", `${JSON.stringify({ type: "acpx.text_delta", text: text.slice(i, i + piece), channel: "output" })}\n`);
+  }
+  await flush();
+  return seen.map((line) => (JSON.parse(line) as { text: string }).text).join("");
+}
+
+test("a credential that follows a keyword is not released when only the keyword was masked", async () => {
+  const value = "n2L2NJ4m04qRGjZfWCT355fVrHvHx8zR";
+  const lead = "The model streams a long answer before it runs the request. ".repeat(24);
+  const trail = " and keeps talking for a good while afterwards so that the held window moves well past it. ".repeat(6);
+  const shapes = [
+    `curl -H "Authorization: Bearer ${value}" https://example.test`,
+    `Authorization: Bearer ${value}`,
+    `mysql --password ${value} -h db`,
+    `tool --api-key ${value} run`,
+    `{"password": "${value}"}`,
+  ];
+  for (const shape of shapes) {
+    // The run token sets how much each channel holds; the stream is far longer than that.
+    for (const piece of [2, 5]) {
+      const out = await streamed(`${lead}${shape}${trail}`, [`eyJ${"a".repeat(300)}`], piece);
+      assert.ok(!out.includes(value.slice(0, 12)), `${shape} (pieces of ${piece}): ${out.slice(lead.length - 20, lead.length + shape.length + 40)}`);
+    }
+  }
+});
+
+test("a token that only the shared patterns recognize is masked even when the run knows no credential at all", async () => {
+  const token = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+  for (const piece of [1, 3, 8, 13]) {
+    const out = await streamed(`Pushing with ${token} now`, [], piece);
+    assert.ok(!out.includes("AbCdEfGhIjKl"), `pieces of ${piece}: ${out}`);
+    assert.ok(out.startsWith("Pushing with ") && out.endsWith(" now"), out);
+  }
+});
+
+test("stored ACP params without a session id do not let the engine reopen its own record", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const first = await runAcp(harness, { runId: "run-1" });
+  assert.equal(first.result.errorMessage ?? null, null, JSON.stringify(first.result));
+  const { acpSessionId: _id, agentSessionId: _agent, ...withoutId } = first.result.sessionParams ?? {};
+  assert.ok(withoutId.runtimeSessionName, "the params still name the engine's record");
+  const second = await runAcp(harness, { runId: "run-2", sessionParams: withoutId });
+  assert.equal(second.result.errorMessage ?? null, null, JSON.stringify(second.result));
+  assert.notEqual(sessionIdOf(second.result), sessionIdOf(first.result), "a fresh session, not the record the engine still holds");
+  const methods = (await fakeLog(harness)).filter((entry) => entry.ev === "rpc").map((entry) => String(entry.method));
+  assert.equal(methods.filter((method) => method === "session/resume" || method === "session/load").length, 0, "nothing was reopened");
+});

@@ -108,6 +108,14 @@ export function redactor(secrets: readonly string[]): Redactor {
 /** How far past the held window a cut may move back to keep a pattern-matched credential whole. */
 const MAX_EXTRA_HOLD = 4096;
 
+/**
+ * The least that stays unwritten at the end of a stream of model output, whatever credentials are known: a token that
+ * only the shared patterns recognize (a GitHub token, a `Bearer` value) is not recognized until all of it has arrived,
+ * so a piece that ends inside one would be written whole. Without this, a run that holds no known credential at all
+ * (no run token, no secret environment) would hold nothing back.
+ */
+export const MIN_OUTPUT_HOLD = 1024;
+
 /** What `settle` decides about text that is still being assembled. */
 export interface Settled {
   /** Redacted, to be written now. */
@@ -125,8 +133,10 @@ export interface Settled {
  * boundary until redacting the two parts gives what redacting the whole gives,
  * so that a token, a `Bearer` header or a `key=value` pair that the shared
  * patterns recognize is never cut into parts that none of them recognizes. When
- * no such boundary is within reach the token is masked from its start, and its
- * continuation is dropped (`skipping`): a cut there would write all of it.
+ * no such boundary is within reach but all of `raw` is inside the window, all of
+ * it is held. Only when `raw` reaches further back than the window is the token
+ * masked from its start, and its continuation dropped (`skipping`): a cut there
+ * would write all of it.
  */
 export function settle(raw: string, hold: number, redact: Redactor): Settled {
   const limit = raw.length - hold;
@@ -137,11 +147,19 @@ export function settle(raw: string, hold: number, redact: Redactor): Settled {
   while (redact(raw.slice(0, cut)) + redact(raw.slice(cut)) !== whole) {
     let boundary = cut - 1;
     while (boundary > floor && !/\s/.test(raw.charAt(boundary - 1))) boundary -= 1;
-    if (boundary <= floor) return maskRun(raw, limit, redact);
+    if (boundary <= floor) {
+      // Nothing older than the window to cut at means the start of `raw` is the cut: hold all of it. Masking the run
+      // that crosses `limit` instead would drop only a keyword of a pattern that spans whitespace (`Bearer`,
+      // `--password`, `"password":`) and release the secret that follows it. The window is bounded, so is the hold.
+      return floor === 0 ? { out: "", held: raw, skipping: false } : maskRun(raw, limit, redact);
+    }
     cut = boundary;
   }
   return { out: redact(raw.slice(0, cut)), held: raw.slice(cut), skipping: false };
 }
+
+/** How many runs after the one that crosses `limit` may be masked with it, to keep a keyword and its value together. */
+const MAX_MASKED_RUNS = 16;
 
 /** The whitespace-delimited run that crosses `limit` is replaced by a marker; what follows its end stays. */
 function maskRun(raw: string, limit: number, redact: Redactor): Settled {
@@ -150,8 +168,25 @@ function maskRun(raw: string, limit: number, redact: Redactor): Settled {
   while (start > 0 && !/\s/.test(raw.charAt(start - 1))) start -= 1;
   const end = raw.slice(limit).search(/\s/);
   // A run that goes on past `raw` is masked whole, a pending credential prefix inside it included. A known credential with whitespace in it that began inside a run that ends stays raw until it is complete.
-  const kept = end < 0 ? raw.length : Math.min(limit + end, raw.length - redact.pending(raw));
-  return { out: `${redact(raw.slice(0, Math.min(start, kept)))}[redacted]`, held: raw.slice(kept), skipping: end < 0 };
+  let skipping = end < 0;
+  let kept = end < 0 ? raw.length : Math.min(limit + end, raw.length - redact.pending(raw));
+  if (!skipping) {
+    // A keyword masked on its own (`Bearer`, `--password`, `"password":`) would release the value after it as an ordinary word.
+    // The cut is safe once what follows redacts alone as it does inside the whole; until then the next run is masked with it.
+    const whole = redact(raw);
+    for (let taken = 0; taken < MAX_MASKED_RUNS && redact(raw.slice(0, kept)) + redact(raw.slice(kept)) !== whole; taken += 1) {
+      const next = raw.slice(kept).search(/\S/);
+      if (next < 0) break;
+      const length = raw.slice(kept + next).search(/\s/);
+      if (length < 0) {
+        kept = raw.length;
+        skipping = true;
+        break;
+      }
+      kept += next + length;
+    }
+  }
+  return { out: `${redact(raw.slice(0, Math.min(start, kept)))}[redacted]`, held: raw.slice(kept), skipping };
 }
 
 /** Drops the start of `text` that continues a masked token; `skipping` tells whether the token goes on. */
@@ -221,8 +256,8 @@ function endsOutput(chunk: string): boolean {
  * Redacts what goes to the host's log. The engine writes each piece of model
  * output as its own JSON line, so a credential the model spells out in two
  * pieces is in neither line. The last `longest - 1` characters of each output
- * channel (more, when a token that the patterns recognize would otherwise be
- * cut) are therefore held back until the next piece of the same channel shows
+ * channel (at least `MIN_OUTPUT_HOLD`, and more when a token that the patterns
+ * recognize would otherwise be cut) are therefore held back until the next piece of the same channel shows
  * they do not start a credential. Other log lines and the other channel do not
  * show that, so they pass without releasing anything, except an event that ends
  * the output (a tool call, a result): what is held is written ahead of it, so
@@ -231,7 +266,7 @@ function endsOutput(chunk: string): boolean {
  */
 export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () => Promise<void> } {
   const deltas = new Map<string, Delta>();
-  const keepLength = Math.max(0, redact.longest - 1);
+  const keepLength = Math.max(MIN_OUTPUT_HOLD, redact.longest - 1);
   const line = (fields: Record<string, unknown>, text: string) => log("stdout", `${JSON.stringify({ ...fields, text })}\n`);
   // The model's text before a tool call or a result is written before it, not after the run: the credential-length hold would otherwise keep all of a short message back.
   // Nothing continues the text, so only the end that is the start of a known credential stays held.

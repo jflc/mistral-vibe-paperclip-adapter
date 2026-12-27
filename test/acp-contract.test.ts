@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -208,4 +209,33 @@ test("the environment test finds the agent command through the PATH the agent is
   assert.equal(found.status, "pass", JSON.stringify(found.checks));
   const hostOnly = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: { ...config, env } } as never);
   assert.ok(hostOnly.checks.some((check) => check.code === "acp_command" && check.level === "error"), "the host's own PATH does not know the command");
+});
+
+test("the environment test never starts the agent in a home nobody chose, and removes the one it made", { skip: process.platform === "win32" }, async (t) => {
+  const harness = await makeAcpHarness(t);
+  const seen = path.join(harness.root, "seen-home");
+  const script = path.join(harness.root, "recording-vibe-acp");
+  await fs.writeFile(script, `#!/bin/sh\nprintf '%s' "$VIBE_HOME" > '${seen}'\nexec '${FAKE_ACP}'\n`, { mode: 0o755 });
+  const { vibeHome: _explicit, ...withoutHome } = harness.config;
+  // No agent is known to the host's environment test, so no home can be resolved; an agent that is known has a dedicated one that may not exist yet.
+  for (const [label, context] of [["no agent", {}], ["a dedicated home", { agentId: "agent-1" }]] as const) {
+    await fs.rm(seen, { force: true });
+    const result = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: { ...withoutHome, acpCommand: script }, ...context } as never);
+    assert.equal(result.status, "pass", `${label}: ${JSON.stringify(result.checks)}`);
+    const home = await fs.readFile(seen, "utf8");
+    assert.ok(home.startsWith(path.join(os.tmpdir(), "vibe-acp-probe-")), `${label}: ${home}`);
+    await assert.rejects(fs.stat(home), `${label}: the throwaway home is removed`);
+  }
+  // A dedicated home that exists is the one a run uses, so it is the one that is checked.
+  const dedicated = path.join(process.env.PAPERCLIP_HOME as string, "instances", process.env.PAPERCLIP_INSTANCE_ID || "default", "vibe-homes", "company-1", "agent-1");
+  await fs.mkdir(dedicated, { recursive: true, mode: 0o700 });
+  await fs.rm(seen, { force: true });
+  const existing = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: { ...withoutHome, acpCommand: script }, agentId: "agent-1" } as never);
+  assert.equal(existing.status, "pass", JSON.stringify(existing.checks));
+  assert.equal(await fs.readFile(seen, "utf8"), dedicated);
+  // A home the operator chose is used as it is.
+  await fs.rm(seen, { force: true });
+  const explicit = await testEnvironment({ companyId: "company-1", adapterType: "mistral_vibe_local", config: { ...harness.config, acpCommand: script } } as never);
+  assert.equal(explicit.status, "pass", JSON.stringify(explicit.checks));
+  assert.equal(await fs.readFile(seen, "utf8"), harness.vibeHome);
 });
