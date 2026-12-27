@@ -93,11 +93,29 @@ const KEYWORDS = ["password", "passwd", "secret", "token", "apikey", "api_key", 
  */
 function actsAsKeyword(value: string): boolean {
   const lower = value.toLowerCase();
-  if (KEYWORDS.some((keyword) => keyword.includes(lower))) return true;
-  return [`${value} ${PROBE}`, `${value}=${PROBE}`, `${value}: ${PROBE}`, `--${value} ${PROBE}`, `"${value}":"${PROBE}"`, `Authorization: ${value} ${PROBE}`].some(
+  return KEYWORDS.some((keyword) => keyword.includes(lower)) || masksFollowing(value);
+}
+
+/** Whether the shared patterns mask a value placed after `word` in any of the forms they recognize. */
+function masksFollowing(word: string): boolean {
+  return [`${word} ${PROBE}`, `${word}=${PROBE}`, `${word}: ${PROBE}`, `--${word} ${PROBE}`, `"${word}":"${PROBE}"`, `Authorization: ${word} ${PROBE}`].some(
     (probe) => !redactDiagnosticText(probe).includes(PROBE),
   );
 }
+
+/**
+ * The shortest end of a credential that the shared patterns treat as a keyword after the rest of it is replaced
+ * (`token`, `credentials`, whatever the patterns know), found by asking them rather than by a list.
+ */
+function keywordTail(value: string): string | undefined {
+  for (let length = MIN_TAIL_LENGTH; length < value.length; length += 1) {
+    const tail = value.slice(value.length - length);
+    if (masksFollowing(`\u0001${tail}`)) return tail;
+  }
+  return undefined;
+}
+
+const MIN_TAIL_LENGTH = 3;
 
 /**
  * Credentials are replaced longest first, so that one that contains another is replaced whole. The shared
@@ -114,9 +132,8 @@ export function redactor(secrets: readonly string[]): Redactor {
   // last word, which still lets the patterns mask what follows it, and the marker is replaced once the patterns have run.
   const tails = new Map<string, string>();
   for (const value of keywords) {
-    const lower = value.toLowerCase();
-    const tail = KEYWORDS.filter((keyword) => lower.endsWith(keyword) && lower.length > keyword.length).sort((a, b) => b.length - a.length)[0];
-    if (tail) tails.set(value, value.slice(value.length - tail.length));
+    const tail = keywordTail(value);
+    if (tail !== undefined) tails.set(value, tail);
   }
   const plain = values.filter((value) => !keywords.has(value));
   // A keyword-like value that holds a shorter known value (`hunter2` in `hunter2-prod`) would be cut by that value's

@@ -997,7 +997,7 @@ test("a known credential that a pattern stops at a hyphen or underscore is repla
 });
 
 test("a vendor-shaped credential that ends in a keyword is replaced whole, at every split, and a following value stays masked", async () => {
-  for (const word of ["token", "secret", "password", "Token"]) {
+  for (const word of ["token", "secret", "password", "Token", "credentials", "api_key", "apikey", "passwd"]) {
     const secret = `ghp_abcdefghijklmnop-privateSuffix-${word}`;
     const redact = redactor(secretValues([], { env: { API_TOKEN: secret } }));
     for (const text of [secret, `x ${secret}=followingValue1234567`, `${secret}: followingValue1234567`]) {
