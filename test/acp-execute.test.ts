@@ -1125,7 +1125,7 @@ test("a vendor-shaped credential that ends in a keyword is replaced whole, at ev
 
 test("another configured value that is part of the stand-in word does not expose a value after a credential that ends in a keyword", () => {
   const secret = "ghp_abcdefghijklmnop-privateSuffix-token";
-  for (const other of ["mark", "zqmark", "zq0z", "mark0zq", "zqma", "rk0z"]) {
+  for (const other of ["mark", "zqmark", "zq0z", "mark0zq", "zqma", "rk0z", "ztok", "zqzt", "oken", "zq0zq", "zqmarkzq0zqmarkzqtoken", "dact", "redacted"]) {
     const redact = redactor(secretValues([], { env: { API_TOKEN: secret, DB_PASSWORD: other } }));
     for (const text of [`--${secret} followingValue1234567`, `--${secret}=followingValue1234567`, `x ${secret}=followingValue1234567`, secret]) {
       const out = redact(text);
