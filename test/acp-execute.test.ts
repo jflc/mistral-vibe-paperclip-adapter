@@ -1234,6 +1234,29 @@ test("a known value that overlaps a keyword-like known value keeps the keyword's
   }
 });
 
+test("a known value that ends partway through a keyword keeps the keyword's masking of what follows", async () => {
+  for (const [known, text] of [
+    [["abcda", "access-t"], "--abcdaccess-token followingValue1234567"],
+    [["abcda", "access-t"], "abcdaccess-token=followingValue1234567"],
+    [["access-t"], "--access-token followingValue1234567"],
+    [["abcdp", "pass"], "--abcdpassword followingValue1234567"],
+  ] as const) {
+    const out = redactor(known)(text);
+    assert.ok(!out.includes("followingValue1234567") && !out.includes("abcd") && !out.includes("access-t"), `${known.join("+")}: ${text} -> ${out}`);
+  }
+  const text = "--abcdaccess-token followingValue1234567";
+  for (let at = 1; at < text.length; at += 1) {
+    const seen: string[] = [];
+    const sink = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor(["abcda", "access-t"]));
+    const delta = (part: string) => `${JSON.stringify({ type: "acpx.text_delta", text: part, channel: "output" })}\n`;
+    await sink.log("stdout", delta(text.slice(0, at)));
+    await sink.log("stdout", delta(text.slice(at)));
+    await sink.flush();
+    const joined = seen.map((entry) => (JSON.parse(entry) as { text: string }).text).join("");
+    assert.ok(!joined.includes("followingValue1234567") && !joined.includes("abcd"), `split ${at}: ${joined}`);
+  }
+});
+
 test("known values in any overlap never leave a character of themselves behind, and the keyword that ends one still masks the next argument", () => {
   // A seeded generator, so a failure repeats: credentials cut from one run of distinct capitals, some ending in a keyword.
   let state = 20260228;

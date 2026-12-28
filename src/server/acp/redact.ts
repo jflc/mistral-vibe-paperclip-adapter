@@ -120,7 +120,7 @@ const TAIL_MARK = "zqmarkzq";
  * what they match, so a shorter value that starts earlier cannot leave the rest of a longer one behind.
  * `swap` is given the value that fills the span, when one does, the value that ends it, and the span's text.
  */
-function replaceOnce(list: readonly string[], swap: (filling: string | undefined, last: string, span: string) => string): (text: string) => string {
+function replaceOnce(list: readonly string[], swap: (filling: string | undefined, last: string, span: string, following: string) => string): (text: string) => string {
   if (list.length === 0) return (text) => text;
   return (text) => {
     const found: Array<{ start: number; end: number; value: string }> = [];
@@ -146,7 +146,7 @@ function replaceOnce(list: readonly string[], swap: (filling: string | undefined
           last = match.value;
         }
       }
-      out += text.slice(cursor, first.start) + swap(filling, last, text.slice(first.start, end));
+      out += text.slice(cursor, first.start) + swap(filling, last, text.slice(first.start, end), /^[\w-]*/.exec(text.slice(end, end + MAX_TAIL_LENGTH))![0]);
       cursor = end;
       index = next;
     }
@@ -199,23 +199,43 @@ export function redactor(secrets: readonly string[]): Redactor {
   const tailMarker = (value: string) => `${TAIL_MARK}${marked.indexOf(value)}${TAIL_MARK}`;
   // A span that ends with a keyword-like value keeps that word, whatever else the span covers, so the patterns still
   // mask what follows it. A keyword-like value that stands alone is left for the patterns (and for `after`).
-  const swapFor = (filling: string | undefined, last: string, span: string) => {
+  // A span can also end partway through a keyword (`access-t` before `oken`): the end of the span and the text after it
+  // would still be a keyword for the patterns, so that end stays, behind a stand-in, until the patterns have run.
+  let cut: string[] = [];
+  const masked = (span: string, following: string) => {
+    if (following !== "") {
+      for (let length = 1; length <= Math.min(span.length, MAX_TAIL_LENGTH); length += 1) {
+        const kept = span.slice(span.length - length);
+        if (masksFollowing(`${TAIL_MARK}c${TAIL_MARK}${kept}${following}`)) {
+          cut.push(kept);
+          return `${TAIL_MARK}c${cut.length - 1}${TAIL_MARK}${kept}`;
+        }
+      }
+    }
+    return "[redacted]";
+  };
+  const swapFor = (filling: string | undefined, last: string, span: string, following: string) => {
     if (filling !== undefined && !tails.has(filling)) {
       if (sheltered.includes(filling)) return marker(sheltered.indexOf(filling));
-      return keywords.has(filling) ? span : "[redacted]";
+      return keywords.has(filling) ? span : masked(span, following);
     }
-    return keywords.has(last) ? tailMarker(last) + keptWord(last) : "[redacted]";
+    return keywords.has(last) ? tailMarker(last) + keptWord(last) : masked(span, following);
   };
   const swap = replaceOnce(values, swapFor);
   const before = sheltered.length === 0
     ? swap
     : (text: string) => sheltered.reduce((acc, value, index) => acc.split(marker(index)).join(value), swap(text));
   // The stand-ins are put back as soon as the patterns have run, so that nothing after reads them.
-  const unmark = marked.length === 0
-    ? (text: string) => text
-    : (text: string) => (text.includes(TAIL_MARK) ? marked.reduce((acc, value) => acc.split(tailMarker(value) + keptWord(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), text) : text);
+  const unmark = (text: string) => {
+    if (!text.includes(TAIL_MARK)) return text;
+    const cutOut = cut.reduce((acc, kept, index) => acc.split(`${TAIL_MARK}c${index}${TAIL_MARK}${kept}`).join("[redacted]"), text);
+    return marked.reduce((acc, value) => acc.split(tailMarker(value) + keptWord(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), cutOut);
+  };
   const after = replaceOnce(values.filter((value) => keywords.has(value) && !tails.has(value)), () => "[redacted]");
-  const redact = (text: string) => after(unmark(redactDiagnosticText(before(text))));
+  const redact = (text: string) => {
+    cut = [];
+    return after(unmark(redactDiagnosticText(before(text))));
+  };
   const pending = (text: string) => {
     let kept = 0;
     for (const value of values) {
