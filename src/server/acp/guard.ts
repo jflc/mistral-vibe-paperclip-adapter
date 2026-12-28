@@ -218,7 +218,9 @@ export class AcpWireGuard {
       typeof params?.sessionId === "string" &&
       (this.policy.refuseResume || (this.policy.resumeOnly !== undefined && params.sessionId !== this.policy.resumeOnly))
     ) {
-      this.evidence.missingSessionId = params.sessionId;
+      // Vibe's own "not found" for the stored session, recorded earlier, is the proof the run acts on; a record the guard refuses
+      // afterwards (the engine looking for its own) must not replace it.
+      this.evidence.missingSessionId ??= params.sessionId;
       return this.replyToClient(id, { code: MISSING_SESSION_CODE, message: `Session not found: ${params.sessionId}` });
     }
     if (method === "session/new" && this.evidence.resumeFailedUnverified) {
@@ -467,15 +469,16 @@ export class AcpWireGuard {
       return;
     }
     const result = record(message.result);
-    if (typeof result?.stopReason === "string") this.evidence.stopReason = result.stopReason;
+    // The last answer decides here too: an answer that carries no stop reason or no counts does not inherit an earlier prompt's.
+    this.evidence.stopReason = typeof result?.stopReason === "string" ? result.stopReason : null;
     const usage = record(result?.usage);
-    if (usage) {
-      this.evidence.promptUsage = {
+    this.evidence.promptUsage = usage
+      ? {
         inputTokens: finiteNumber(usage.inputTokens),
         outputTokens: finiteNumber(usage.outputTokens),
         totalTokens: finiteNumber(usage.totalTokens),
-      };
-    }
+      }
+      : null;
   }
 }
 
@@ -503,6 +506,8 @@ export function interpose(child: ChildProcess, policy: GuardPolicy, evidence: Ac
       callback();
     },
     final(callback) {
+      // A last message that has no newline is still a message: it goes out before the agent's stdin closes.
+      fromClient.end();
       agentIn.end();
       callback();
     },

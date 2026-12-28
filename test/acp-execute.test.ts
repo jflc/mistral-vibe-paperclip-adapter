@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { hostSecrets, redactedLog, redactLine, redactor, secretValues } from "../src/server/acp/redact.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
-import { fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
+import { FAKE_ACP, fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
 
 const acpOf = (result: { resultJson?: Record<string, unknown> | null }) => (result.resultJson as { acp: Record<string, unknown> }).acp;
 const sessionIdOf = (result: { sessionParams?: Record<string, unknown> | null }) => String(result.sessionParams?.acpSessionId);
@@ -200,6 +200,23 @@ test("a run that cannot start because of a managed environment key creates no st
   assert.deepEqual(created, [], "nothing was created below the instance directory");
   assert.ok(!logs.join("").includes("Using dedicated Vibe home"));
   assert.equal((await fakeLog(harness)).length, 0, "no agent was started");
+});
+
+test("an agent command that cannot be found is a configuration failure before anything is created, as for the CLI engine", async (t) => {
+  const harness = await makeAcpHarness(t, { vibeHome: "", acpCommand: "no-such-vibe-acp" });
+  const { result, logs } = await runAcp(harness);
+  assert.equal(result.errorCode, "vibe_adapter_setup_error");
+  assert.equal(result.errorFamily, "configuration");
+  assert.match(String(result.errorMessage), /no-such-vibe-acp/);
+  const created = await fs.readdir(path.join(harness.root, "paperclip"), { recursive: true }).catch(() => [] as string[]);
+  assert.deepEqual(created, [], "nothing was created below the instance directory");
+  assert.ok(!logs.join("").includes("Using dedicated Vibe home"));
+  // The agent's own PATH decides, as it does for the engine that starts it.
+  const bin = path.join(harness.root, "bin");
+  await fs.mkdir(bin);
+  await fs.symlink(FAKE_ACP, path.join(bin, "configured-vibe-acp"));
+  const configured = await makeAcpHarness(t, { acpCommand: "configured-vibe-acp" }, { PATH: `${bin}${path.delimiter}${process.env.PATH}` });
+  assert.equal((await runAcp(configured)).result.errorMessage ?? null, null);
 });
 
 test("a rejected max_turns, an unknown model and a missing capability each refuse setup", async (t) => {

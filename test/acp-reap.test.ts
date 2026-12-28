@@ -8,7 +8,13 @@ const hasSetsid = process.platform === "linux" && spawnSync("sh", ["-c", "comman
 test("a group that holds only a zombie nobody waits for has nothing left to stop", { skip: !hasSetsid && "needs Linux and setsid" }, async (t) => {
   // The parent never waits: its child is the sole member of a group of its own, and it exited at once, so it stays a zombie.
   const parent = spawn("sh", ["-c", "setsid sh -c 'echo $$; exit 0' & exec sleep 30"], { stdio: ["ignore", "pipe", "ignore"], detached: true });
-  t.after(() => void process.kill(-parent.pid!, "SIGKILL"));
+  t.after(() => {
+    try {
+      process.kill(-parent.pid!, "SIGKILL");
+    } catch {
+      // The group is gone already: nothing left to clean up, and a failing hook would fail the test for it.
+    }
+  });
   const groupId = await new Promise<number>((resolve) => parent.stdout!.once("data", (data) => resolve(Number(String(data).trim()))));
   const started = Date.now();
   const report = await reapProcessGroups([groupId], 5_000);

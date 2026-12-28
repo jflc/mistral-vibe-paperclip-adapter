@@ -150,3 +150,21 @@ test("the model that was applied and read back is the one reported, not the one 
   // Nothing was applied (no model configured): the engine's own report of Vibe's active model stands.
   assert.equal(mapAcpResult({ exitCode: 0, signal: null, timedOut: false, model: "mistral-large" }, input()).model, "mistral-large");
 });
+
+test("a turn Vibe ended as cancelled on its own is a failure with a code, not an exit with neither code nor message", () => {
+  const evidence = createEvidence();
+  evidence.verifiedSessionId = "S1";
+  evidence.promptForwarded = true;
+  evidence.stopReason = "cancelled";
+  // What the shared engine returns for a cancelled terminal that nobody asked for.
+  const engine: AdapterExecutionResult = { exitCode: 1, signal: null, timedOut: false, errorCode: null, errorMessage: null };
+  const out = mapAcpResult(engine, input({ evidence }));
+  assert.equal(out.exitCode, 1);
+  assert.equal(out.errorCode, "vibe_turn_cancelled");
+  assert.match(String(out.errorMessage), /no stop was requested/);
+  assert.equal(out.usageComplete, false, "a cancelled turn may have a request in flight");
+  // A stop the host or the deadline asked for keeps its own code, and a failure the engine already named is not renamed.
+  assert.equal(mapAcpResult(engine, input({ evidence, hostCancelled: true })).errorCode, "cancelled");
+  assert.equal(mapAcpResult(engine, input({ evidence, deadlineTimedOut: true })).errorCode, "vibe_timeout");
+  assert.equal(mapAcpResult({ ...engine, errorCode: "acpx_tool_stalled", errorMessage: "stalled" }, input({ evidence })).errorCode, "acpx_tool_stalled");
+});

@@ -88,6 +88,10 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
     if (!out.errorMessage) out.errorMessage = evidence.promptError.message;
   } else if (evidence.stopReason === "max_turn_requests") {
     Object.assign(out, { exitCode: 1, errorCode: "vibe_turn_limit", errorMessage: `Vibe stopped at the turn limit (${config.maxTurns})`, errorFamily: null });
+  } else if (evidence.stopReason === "cancelled" && !out.errorCode) {
+    // A stop the host or the deadline asked for was handled above. Vibe ended the turn as cancelled on its own, and the engine
+    // reports that as a failed exit with neither a code nor a message, which the host cannot tell from a crash.
+    Object.assign(out, { exitCode: 1, errorCode: "vibe_turn_cancelled", errorMessage: out.errorMessage || "Vibe ended the turn as cancelled, but no stop was requested", errorFamily: null });
   } else if (engineSucceeded && (!evidence.verifiedSessionId || !evidence.promptForwarded || !evidence.stopReason)) {
     // The shared engine reported success without the guard having seen a
     // verified session answer a prompt.

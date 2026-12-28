@@ -290,6 +290,50 @@ test("a prompt that fails after an answered one does not keep the earlier stop r
   assert.equal(w.evidence.promptUsage, null, "its usage is not the earlier prompt's");
 });
 
+test("a later answer without a stop reason or counts does not inherit an earlier prompt's", async () => {
+  const w = wire();
+  const settle = w.agentApplies({ mode: "accept-edits" });
+  await establish(w);
+  for (let i = 0; i < 3; i += 1) {
+    settle();
+    await nextTick();
+  }
+  w.engine({ id: 3, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  w.agent({ id: 3, result: { stopReason: "max_turn_requests", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } } });
+  w.engine({ id: 4, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  w.agent({ id: 4, result: {} });
+  assert.equal(w.evidence.stopReason, null, "the second answer named no stop reason");
+  assert.equal(w.evidence.promptUsage, null, "its usage is not the first prompt's, so it cannot read as complete");
+});
+
+test("the engine looking for a record of its own after Vibe proved the stored session gone does not replace that proof", () => {
+  const w = wire({ resumeOnly: "S1" });
+  w.engine({ id: 2, method: "session/resume", params: { sessionId: "S1" } });
+  w.agent({ id: 2, error: { code: -32602, message: "Session not found: S1", data: { session_id: "S1" } } });
+  assert.equal(w.evidence.missingSessionId, "S1");
+  w.engine({ id: 3, method: "session/load", params: { sessionId: "S2" } });
+  assert.match(w.toClient.at(-1)?.error.message, /Session not found: S2/, "the record of another session is still refused");
+  assert.equal(w.evidence.missingSessionId, "S1", "Vibe's proof about the stored session stays what the run acts on");
+  // The other way round, Vibe's own answer for the stored session is the proof whatever the guard refused before.
+  const first = wire({ resumeOnly: "S1" });
+  first.engine({ id: 2, method: "session/load", params: { sessionId: "S2" } });
+  assert.equal(first.evidence.missingSessionId, "S2");
+  first.engine({ id: 3, method: "session/resume", params: { sessionId: "S1" } });
+  first.agent({ id: 3, error: { code: -32602, message: "Session not found: S1", data: { session_id: "S1" } } });
+  assert.equal(first.evidence.missingSessionId, "S1");
+});
+
+test("a last message the engine wrote without a newline reaches the agent before its stdin closes", async () => {
+  const child = spawn(process.execPath, ["-e", "process.stdin.on('data', (data) => process.stdout.write(data))"], { stdio: ["pipe", "pipe", "ignore"] });
+  interpose(child, policy, createEvidence());
+  child.stdin!.on("error", () => {});
+  const chunks: Buffer[] = [];
+  child.stdout!.on("data", (chunk: Buffer) => chunks.push(chunk));
+  child.stdin!.end(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "session/cancel", params: { sessionId: "S1" } }));
+  await new Promise((resolve) => child.once("close", resolve));
+  assert.match(Buffer.concat(chunks).toString(), /"id":7/);
+});
+
 test("a last line without a newline is delivered at the end of the stream when it is complete JSON, and dropped when it was cut short", () => {
   const lines: string[] = [];
   const splitter = new LineSplitter((line) => lines.push(line));

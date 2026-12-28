@@ -118,6 +118,16 @@ test("the adapter keeps the CLI engine unless an agent opts into ACP", async (t)
   assert.match(String(result.errorMessage), /Vibe --help|flags|help/i);
 });
 
+test("an agent that opts into ACP runs through the ACP engine, not the CLI", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const ctx = { ...(contextFor(harness) as object), context: { taskId: "T-1", marker: "do the task" }, authToken: "paperclip-run-jwt-1", onMeta: async () => {} } as never;
+  const result = await execute(ctx);
+  assert.equal(result.errorMessage ?? null, null, JSON.stringify(result));
+  assert.equal(result.exitCode, 0);
+  assert.equal(prompts(await fakeLog(harness)).length, 1, "the prompt reached vibe-acp");
+  assert.ok((result.resultJson as { acp?: unknown } | undefined)?.acp, "the result carries the ACP engine's evidence");
+});
+
 function contextFor(harness: Awaited<ReturnType<typeof makeAcpHarness>>) {
   return {
     runId: "run-1",
@@ -186,6 +196,23 @@ test("the environment test checks ACP readiness with no model request", async (t
   (keyless.config.env as Record<string, string>).MISTRAL_API_KEY = "";
   const unknown = await testEnvironment(ctx(keyless.config));
   assert.ok(unknown.checks.some((check) => check.code === "billing_identity" && /unknown/.test(check.message)));
+});
+
+test("the environment test fails while the server holds credentials the engine refuses to start an agent with", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const ctx = { companyId: "company-1", adapterType: "mistral_vibe_local", config: harness.config } as never;
+  process.env.ACPX_AUTH_TEST_ONLY = "1";
+  try {
+    const result = await testEnvironment(ctx);
+    assert.equal(result.status, "fail", JSON.stringify(result.checks));
+    assert.ok(result.checks.some((check) => check.code === "acpx_auth_env" && check.level === "error" && /ACPX_AUTH_TEST_ONLY/.test(check.message)), JSON.stringify(result.checks));
+    assert.equal(spawns(await fakeLog(harness)).length, 0, "no agent was started for a probe that every run would contradict");
+    const { result: run } = await runAcp(harness);
+    assert.equal(run.errorCode, "acpx_auth_required", "a run refuses for the same reason");
+  } finally {
+    delete process.env.ACPX_AUTH_TEST_ONLY;
+  }
+  assert.equal((await testEnvironment(ctx)).status, "pass");
 });
 
 test("the environment test keeps configured credentials out of an agent's startup error", async (t) => {

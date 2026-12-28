@@ -2,13 +2,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult, AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { assertNoHostAcpxAuthEnvironment } from "@paperclipai/adapter-utils/acpx-engine/stock-runtime-options";
 import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../metadata.js";
 import { checkDedicatedVibeHome, readConfig } from "./config.js";
 import { acpAgentVersion, checkInitializeResult } from "./acp/guard.js";
 import { probeAcpInitialize } from "./acp/probe.js";
 import { redactor, secretValues } from "./acp/redact.js";
-import { checkAcpSupport, isSupportedVibeAcpVersion } from "./acp/settings.js";
+import { acpLookupEnv, checkAcpSupport, isSupportedVibeAcpVersion } from "./acp/settings.js";
 import { errorMessage } from "./skill-state.js";
 import { buildEnvironment, probeVibe, requiredVibeFlags } from "./runtime.js";
 import { unsupportedExecutionTargetMessage } from "./target.js";
@@ -45,8 +46,16 @@ async function acpChecks(checks: AdapterEnvironmentCheck[], config: ReturnType<t
     checks.push({ code: "env", level: "error", message: `Environment variable ${managed} is managed by Paperclip` });
     return checks;
   }
+  // The shared engine refuses to start any agent while the server's environment holds ACPX_AUTH_* credentials, so a probe that passed
+  // here would be followed by runs that all fail.
+  try {
+    assertNoHostAcpxAuthEnvironment();
+  } catch (error) {
+    checks.push({ code: "acpx_auth_env", level: "error", message: errorMessage(error), hint: "Unset these variables in the Paperclip server's environment." });
+    return checks;
+  }
   // Host defaults first: a PATH or HOME the agent configures is what its run uses, so it decides where the command is found.
-  const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...config.env };
+  const env = acpLookupEnv(config);
   // The probe starts the real agent, and Vibe writes its log, history and trust list into its home as it starts. A diagnostic
   // must not create a home: with no agent known there is none to resolve (and the host's own `~/.vibe` is no one's to use),
   // a dedicated home that does not exist yet is created, private, by the first run, and a home the operator named that is

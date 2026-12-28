@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { asString, resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
+import { asString, ensurePathInEnv, resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
 import { SAFE_PATH_SEGMENT, type VibeAdapterConfig, type VibeHomeScope } from "../config.js";
 import { APPROVAL_MODES, type ApprovalMode } from "./guard.js";
 
@@ -17,6 +17,14 @@ function isValidAcpCommand(command: string): boolean {
 export function isSupportedVibeAcpVersion(version: string): boolean {
   const match = /^3\.2\.(\d+)(?:$|[-+.])/.exec(version);
   return match !== null && Number(match[1]) >= 8;
+}
+
+/**
+ * The environment the agent command is looked up in: the PATH and HOME the agent is configured with, the host's own only
+ * as defaults. A run and the environment test must agree on it, so that a command one of them finds the other finds too.
+ */
+export function acpLookupEnv(config: Pick<VibeAdapterConfig, "env">): Record<string, string> {
+  return ensurePathInEnv({ PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...config.env }) as Record<string, string>;
 }
 
 export interface AcpSupport {

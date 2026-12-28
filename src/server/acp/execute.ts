@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { createAcpxEngineExecutor } from "@paperclipai/adapter-utils/acpx-engine/execute";
-import { ensureAbsoluteDirectory, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
+import { ensureAbsoluteDirectory, ensureCommandResolvable, isForbiddenConfigEnvKey } from "@paperclipai/adapter-utils/server-utils";
 import { type } from "../../metadata.js";
 import { groupAlive, type SpawnMeta } from "../cancellation.js";
 import { ensureDedicatedVibeHome, readConfig, type VibeAdapterConfig } from "../config.js";
@@ -13,7 +13,7 @@ import { UnsupportedExecutionTargetError, unsupportedExecutionTargetMessage } fr
 import { createEvidence, type AcpEvidence } from "./guard.js";
 import { guardedRuntimeFactory, loadCreateAcpRuntime } from "./launch.js";
 import { buildVibeLaunchEnv } from "./launch-env.js";
-import { ensurePrivateStateDir, isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
+import { acpLookupEnv, ensurePrivateStateDir, isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
 import { hostSecrets, redactDeep, redactedLog, redactor, secretValues } from "./redact.js";
 import { mapAcpResult, usageIsComplete } from "./result.js";
 import { reapProcessGroups, type ReapReport } from "./reap.js";
@@ -233,6 +233,9 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     // Before anything is created: a run that cannot start leaves nothing behind (the state directory, the home and the skill links).
     assertNoManagedEnv(config);
     await ensureAbsoluteDirectory(config.cwd);
+    // As the CLI engine's support check does: an agent command that is not there is a configuration failure of this adapter, found
+    // before anything is created, not the engine's own start failure (which carries no error family).
+    await ensureCommandResolvable(settings.acpCommand, config.cwd, acpLookupEnv(config));
     await ensurePrivateStateDir(settings.stateDir);
     // Before any Vibe process, so none runs in a home that is not yet private.
     if (await ensureDedicatedVibeHome(config)) {
