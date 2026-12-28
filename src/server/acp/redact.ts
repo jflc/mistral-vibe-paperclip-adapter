@@ -118,9 +118,9 @@ const TAIL_MARK = "zqmarkzq";
  * Replaces every place a known value occurs, in one pass over the text, so that what one replacement wrote is not read
  * by the next. Values that overlap in the text (`abcd` and `bcdefg` in `abcdefg`) are replaced as one span, the union of
  * what they match, so a shorter value that starts earlier cannot leave the rest of a longer one behind.
- * `swap` is given the value that fills the span, when one does, and otherwise the value that ends it.
+ * `swap` is given the value that fills the span, when one does, the value that ends it, and the span's text.
  */
-function replaceOnce(list: readonly string[], swap: (filling: string | undefined, last: string) => string): (text: string) => string {
+function replaceOnce(list: readonly string[], swap: (filling: string | undefined, last: string, span: string) => string): (text: string) => string {
   if (list.length === 0) return (text) => text;
   return (text) => {
     const found: Array<{ start: number; end: number; value: string }> = [];
@@ -146,7 +146,7 @@ function replaceOnce(list: readonly string[], swap: (filling: string | undefined
           last = match.value;
         }
       }
-      out += text.slice(cursor, first.start) + swap(filling, last);
+      out += text.slice(cursor, first.start) + swap(filling, last, text.slice(first.start, end));
       cursor = end;
       index = next;
     }
@@ -192,24 +192,28 @@ export function redactor(secrets: readonly string[]): Redactor {
   // replacement, and `after` would no longer match the rest of it. It is swapped for a marker in its place in the
   // longest-first order, so a longer plain value that holds it is still replaced whole, and put back once the plain values are gone.
   const sheltered = values.filter((value) => keywords.has(value) && !tails.has(value) && plain.some((other) => value.includes(other)));
-  const marked = [...tails.keys()];
-  const steps = values.filter((value) => !keywords.has(value) || sheltered.includes(value) || tails.has(value));
+  // Every keyword-like value can end a span: the word that stays is its own last word, or all of it.
+  const marked = [...keywords];
+  const keptWord = (value: string) => tails.get(value) ?? value;
   const marker = (index: number) => `\u0000${index}\u0000`;
   const tailMarker = (value: string) => `${TAIL_MARK}${marked.indexOf(value)}${TAIL_MARK}`;
-  // A span that ends with a credential whose last word is a keyword keeps that word, whatever else the span covers.
-  const swapFor = (filling: string | undefined, last: string) => {
-    const tail = tails.get(last);
-    if (tail !== undefined) return tailMarker(last) + tail;
-    return filling !== undefined && sheltered.includes(filling) ? marker(sheltered.indexOf(filling)) : "[redacted]";
+  // A span that ends with a keyword-like value keeps that word, whatever else the span covers, so the patterns still
+  // mask what follows it. A keyword-like value that stands alone is left for the patterns (and for `after`).
+  const swapFor = (filling: string | undefined, last: string, span: string) => {
+    if (filling !== undefined && !tails.has(filling)) {
+      if (sheltered.includes(filling)) return marker(sheltered.indexOf(filling));
+      return keywords.has(filling) ? span : "[redacted]";
+    }
+    return keywords.has(last) ? tailMarker(last) + keptWord(last) : "[redacted]";
   };
-  const swap = replaceOnce(steps, swapFor);
+  const swap = replaceOnce(values, swapFor);
   const before = sheltered.length === 0
     ? swap
     : (text: string) => sheltered.reduce((acc, value, index) => acc.split(marker(index)).join(value), swap(text));
   // The stand-ins are put back as soon as the patterns have run, so that nothing after reads them.
   const unmark = marked.length === 0
     ? (text: string) => text
-    : (text: string) => (text.includes(TAIL_MARK) ? marked.reduce((acc, value) => acc.split(tailMarker(value) + tails.get(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), text) : text);
+    : (text: string) => (text.includes(TAIL_MARK) ? marked.reduce((acc, value) => acc.split(tailMarker(value) + keptWord(value)).join("[redacted]").split(tailMarker(value)).join("[redacted]"), text) : text);
   const after = replaceOnce(values.filter((value) => keywords.has(value) && !tails.has(value)), () => "[redacted]");
   const redact = (text: string) => after(unmark(redactDiagnosticText(before(text))));
   const pending = (text: string) => {

@@ -1192,6 +1192,68 @@ test("known values that overlap in the text are replaced as one span, whichever 
   }
 });
 
+test("a known value that overlaps a keyword-like known value keeps the keyword's masking of what follows", async () => {
+  for (const [known, text] of [
+    [["abcdp", "password"], "--abcdpassword followingValue1234567"],
+    [["abcdp", "password"], "abcdpassword=followingValue1234567"],
+    [["abcdp", "password"], "x --password followingValue1234567 abcdp"],
+    [["xtok", "token"], "--xtoken followingValue1234567"],
+    [["abcdpa", "password"], "--abcdpassword followingValue1234567"],
+  ] as const) {
+    const out = redactor(known)(text);
+    assert.ok(!out.includes("followingValue1234567") && !out.includes("assword") && !out.includes("abcd"), `${known.join("+")}: ${text} -> ${out}`);
+  }
+  // Streamed in pieces, split at every position: neither the suffix nor the next argument comes out.
+  const text = "--abcdpassword followingValue1234567";
+  for (let at = 1; at < text.length; at += 1) {
+    const seen: string[] = [];
+    const sink = redactedLog(async (_stream, chunk) => void seen.push(chunk), redactor(["abcdp", "password"]));
+    const delta = (part: string) => `${JSON.stringify({ type: "acpx.text_delta", text: part, channel: "output" })}\n`;
+    await sink.log("stdout", delta(text.slice(0, at)));
+    await sink.log("stdout", delta(text.slice(at)));
+    await sink.flush();
+    const joined = seen.map((entry) => (JSON.parse(entry) as { text: string }).text).join("");
+    assert.ok(!joined.includes("assword") && !joined.includes("followingValue1234567"), `split ${at}: ${joined}`);
+  }
+});
+
+test("known values in any overlap never leave a character of themselves behind, and the keyword that ends one still masks the next argument", () => {
+  // A seeded generator, so a failure repeats: credentials cut from one run of distinct capitals, some ending in a keyword.
+  let state = 20260228;
+  const next = (n: number) => {
+    state = (state * 1103515245 + 12345) % 2147483648;
+    return state % n;
+  };
+  const capitals = "BFGHIJKLMNOPQSUVWXYZ"; // none is a letter of the mask the patterns write (REDACTED)
+  for (let round = 0; round < 1500; round += 1) {
+    const from = next(6);
+    const body = capitals.slice(from, from + 8 + next(10));
+    const keyword = ["", "token", "password", "secret"][next(4)]!;
+    const separator = ["=", " ", ": "][next(3)]!;
+    const text = `${["", "--", "x "][next(3)]}${body}${keyword}${separator}zzfollow1234567`;
+    const known = new Set<string>();
+    for (let count = 1 + next(4); count > 0; count -= 1) {
+      // Cut from the credential and its keyword together, so a value can end or start inside the keyword.
+      const whole = body + keyword;
+      const start = next(whole.length - 3);
+      known.add(whole.slice(start, start + 4 + next(whole.length - start - 3)));
+    }
+    if (next(2) === 0 && keyword) known.add(keyword);
+    const values = [...known].filter((value) => value.length >= 4);
+    const out = redactor(values)(text);
+    const covered = new Set<number>();
+    for (const value of values) {
+      for (let at = text.indexOf(value); at !== -1; at = text.indexOf(value, at + 1)) for (let i = at; i < at + value.length; i += 1) covered.add(i);
+    }
+    const left = [...covered].map((i) => text[i]!).filter((ch) => capitals.includes(ch) && out.includes(ch));
+    const shown = `values ${JSON.stringify(values)} in ${JSON.stringify(text)} -> ${JSON.stringify(out)}`;
+    assert.deepEqual(left, [], shown);
+    // When a known value covers the keyword to its end, the argument after it is masked, as it is with no known value.
+    const keywordEnd = text.indexOf(keyword, text.indexOf(body)) + keyword.length;
+    if (keyword && separator === "=" && covered.has(keywordEnd - 1)) assert.ok(!out.includes("zzfollow1234567"), shown);
+  }
+});
+
 test("keyword-like known values are still replaced after the patterns", () => {
   for (const [known, text, value] of [["Bearer", "Authorization: Bearer abcdefghijklmnop123456", "abcdefghijklmnop123456"], ["pass", "mysql --password samplePrivateValue999", "samplePrivateValue999"], ["password", "mysql --password samplePrivateValue999", "samplePrivateValue999"]] as const) {
     assert.ok(!redactor([known])(text).includes(value), known);
