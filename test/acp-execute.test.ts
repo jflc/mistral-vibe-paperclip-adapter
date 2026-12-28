@@ -383,6 +383,40 @@ test("provider errors keep their structure: quota with reset, rate limit, config
   for (const result of [usage, rate, config, auth]) assert.equal(result.usageComplete, false);
 });
 
+test("a login or allowance Vibe asks for when it opens the session is classified like the same error at the prompt", async (t) => {
+  const harness = await makeAcpHarness(t);
+  await fs.writeFile(path.join(harness.vibeHome, "fake-control.json"), JSON.stringify({ newError: "auth" }));
+  const auth = (await runAcp(harness)).result;
+  assert.deepEqual([auth.errorCode, auth.errorFamily], ["vibe_auth_error", "configuration"]);
+  assert.match(String(auth.errorMessage), /Sign in to Mistral/);
+  await fs.writeFile(path.join(harness.vibeHome, "fake-control.json"), JSON.stringify({ newError: "usage_limit" }));
+  const usage = (await runAcp(harness)).result;
+  assert.deepEqual([usage.errorCode, usage.errorFamily, usage.retryNotBefore], ["vibe_usage_limit", "provider_quota", "2027-01-01T00:00:00.000Z"]);
+  assert.equal(prompts(await fakeLog(harness)).length, 0, "no prompt reached a session that was never opened");
+  // Once Vibe opens the session the earlier refusal is not the run's outcome.
+  await fs.writeFile(path.join(harness.vibeHome, "fake-control.json"), "{}");
+  const opened = (await runAcp(harness)).result;
+  assert.equal(opened.errorCode ?? null, null);
+  assert.equal(opened.exitCode, 0);
+});
+
+test("a log sink that fails on the notice of a fresh session does not turn the retry into a setup error", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const first = await runAcp(harness, { runId: "run-1" });
+  await fs.rm(path.join(harness.vibeHome, "fake-sessions"), { recursive: true, force: true });
+  const second = await runAcp(harness, {
+    runId: "run-2",
+    sessionParams: first.result.sessionParams ?? null,
+    onLog: async (_stream, chunk) => {
+      if (chunk.includes("starting a fresh session")) throw new Error("the host's log sink failed");
+    },
+  });
+  assert.equal(second.result.errorMessage ?? null, null, JSON.stringify(second.result));
+  assert.equal(second.result.exitCode, 0);
+  assert.notEqual(sessionIdOf(second.result), sessionIdOf(first.result));
+  assert.equal(acpOf(second.result).recoveredMissingSession, true);
+});
+
 test("a secret that is part of the reset time does not rewrite the time the host reads", async (t) => {
   const harness = await makeAcpHarness(t, {}, { API_TOKEN: "2027-01" });
   const { result } = await runAcp(harness, { marker: "USAGE_LIMIT" });
@@ -737,6 +771,17 @@ test("the run-scoped tool token the host hands over is a known credential", () =
   const known = hostSecrets({ runtimeTools: { bearerToken: token } } as never);
   assert.ok(known.includes(token));
   assert.equal(redactor(known)(`Authorization seen: ${token} end`).includes(token), false);
+});
+
+test("the password of a proxy the agent inherits from the server's environment is a known credential", () => {
+  const password = "proxy-pw-0123456789";
+  // The engine matches the names without regard to case; a proxy without a password and other variables name no credential.
+  const env = { https_proxy: `http://user:${password}@proxy.local:3128`, NO_PROXY: "localhost", HTTP_PROXY: "http://proxy.local:3128", UNRELATED_URL: "http://u:other-pw-0123456789@h" };
+  const known = hostSecrets({} as never, env);
+  assert.deepEqual(known, [password]);
+  const message = `ProxyError: cannot connect to http://user:${password}@proxy.local:3128`;
+  assert.equal(redactor(known)(message).includes(password), false);
+  assert.deepEqual(hostSecrets({} as never, {}), []);
 });
 
 test("a setup failure after the config is read keeps the config's secrets out of its message", async (t) => {

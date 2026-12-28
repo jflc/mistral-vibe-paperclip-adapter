@@ -17,7 +17,8 @@
 // {"resumeGrandchild":true} (a resume leaves an orphaned process in the agent's group that survives SIGTERM, noting it in $FAKE_LOG.term),
 // FAKE_STDERR_ECHO (print the run's tokens to stderr),
 // $VIBE_HOME/fake-control.json {"resumeError":"invalid"} (a -32602 that names the session but says the parameters are invalid, session intact),
-// {"emptyUsage":true} (the prompt result carries `usage: {}`).
+// {"emptyUsage":true} (the prompt result carries `usage: {}`),
+// {"newError":"auth"} or {"newError":"usage_limit"} (`session/new` fails as Vibe does without a login or without allowance).
 // Behaviour switches (prompt text): RATE_LIMIT, USAGE_LIMIT, CONFIG_ERROR,
 // SPAWN (leave a grandchild), PERMISSION (ask to run a tool), HANG, SLOW, WRITE
 // (write bash-ran.txt in the cwd, as an approved tool would).
@@ -152,6 +153,9 @@ function handle(message) {
         },
       }), Number(process.env.FAKE_SLOW_START_MS ?? 0));
     case "session/new": {
+      // As the real Vibe 3.2.8 with no login: the session cannot be opened, and Vibe says so with -32000.
+      if (control().newError === "auth") return fail(id, -32000, "Sign in to Mistral to continue.");
+      if (control().newError === "usage_limit") return fail(id, -31001, "You're out of Vibe allowance. It resets on January 1, 2027.", { provider: "mistral", reason: "usage_limit", resetAt: "2027-01-01T00:00:00+00:00" });
       const session = { id: crypto.randomUUID(), cwd: params.cwd, mode: process.env.FAKE_INITIAL_MODE ?? "accept-edits", model: "mistral-large", thinking: "high", cost: 0, history: [] };
       save(session);
       return send({ id, result: { sessionId: session.id, modes: { currentModeId: session.mode, availableModes: [] }, configOptions: options(session), _meta: { workspace_trust: { status: "untrusted" } } } });

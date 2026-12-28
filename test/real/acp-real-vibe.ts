@@ -184,9 +184,9 @@ if (wanted("mcp-config")) {
   const first = await run(s, "USE_MCP", { mcp: mcpServer("mcp-synthetic-token-AAAAAAAA") });
   const traffic = (await lines(mcpLog)).slice(before);
   const user = traffic.filter((entry) => entry.auth === null).length;
-  const run_ = traffic.filter((entry) => entry.auth === hash("mcp-synthetic-token-AAAAAAAA") && !entry.denied).length;
-  console.log(`INFO  mcp-config: user-configured server requests=${user}, run-scoped server requests=${run_} (${user > 0 ? "merged" : "replaced"}) summary=${String(first.result.summary ?? "").slice(0, 80)}`);
-  check("mcp-config: the run-scoped server is reachable beside an explicit home's own config", run_ > 0);
+  const runScoped = traffic.filter((entry) => entry.auth === hash("mcp-synthetic-token-AAAAAAAA") && !entry.denied).length;
+  console.log(`INFO  mcp-config: user-configured server requests=${user}, run-scoped server requests=${runScoped} (${user > 0 ? "merged" : "replaced"}) summary=${String(first.result.summary ?? "").slice(0, 80)}`);
+  check("mcp-config: the run-scoped server is reachable beside an explicit home's own config", runScoped > 0);
 }
 
 if (wanted("recovery")) {

@@ -228,6 +228,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
   let agentStarted = false;
   const agentGroups = new Set<number>();
   const leftovers: ReapReport = { found: 0, forced: 0, survivors: 0 };
+  const stoppedRun = () => stoppedAfterStart(deadline.timedOut, config.timeoutSec, ctx.signal?.aborted === true && leftovers.survivors === 0, leftovers.forced > 0);
   try {
     if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
     // Before anything is created: a run that cannot start leaves nothing behind (the state directory, the home and the skill links).
@@ -394,7 +395,11 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
             : storedMissing
               ? "The stored Vibe session no longer exists"
               : "The engine's own session record was not reopened";
-          await ctx.onLog("stderr", `[paperclip-vibe] ${reason}; starting a fresh session\n`);
+          // A notice: a log sink that fails must not turn the retry it announces into a setup error, like the leftover-process notice.
+          await ctx.onLog("stderr", `[paperclip-vibe] ${reason}; starting a fresh session\n`).catch(() => {});
+          // The call can be the one that sees the stop (a sink that fails as the host cancels): the stop is what the run
+          // reports, and no replacement session starts. An agent has run by now, so no replay is authorized either.
+          if (stopped()) return stoppedRun();
           outcome = await attempt(null);
         }
       }
@@ -423,7 +428,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     if (!stopped()) throw error;
     // No agent ever started: nothing ran, so replay is safe.
     if (!agentStarted) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
-    return stoppedAfterStart(deadline.timedOut, config.timeoutSec, ctx.signal?.aborted === true && leftovers.survivors === 0, leftovers.forced > 0);
+    return stoppedRun();
   } finally {
     deadline.dispose();
   }

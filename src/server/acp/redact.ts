@@ -16,14 +16,29 @@ export type Redactor = ((text: string) => string) & {
  * agent's identity key (the engine puts both into the agent's environment) and
  * the exporter credentials of a company's observability.
  */
-export function hostSecrets(ctx: Pick<AdapterExecutionContext, "authToken" | "agentIdentity" | "observability" | "runtimeTools">): string[] {
+export function hostSecrets(
+  ctx: Pick<AdapterExecutionContext, "authToken" | "agentIdentity" | "observability" | "runtimeTools">,
+  hostEnv: NodeJS.ProcessEnv = process.env,
+): string[] {
   return [
     ...(ctx.authToken ? [ctx.authToken] : []),
     // Handed to the engine with the rest of the context, so a version that delivers it must find it redacted.
     ...(ctx.runtimeTools?.bearerToken ? [ctx.runtimeTools.bearerToken] : []),
     ...(ctx.agentIdentity?.privateKeyPem ? [ctx.agentIdentity.privateKeyPem] : []),
     ...observabilitySecretValues(ctx.observability),
+    ...inheritedProxyPasswords(hostEnv),
   ];
+}
+
+/** The proxy variables the engine lets the agent inherit from the server (it matches names without regard to case). */
+const INHERITED_PROXY_KEYS = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]);
+
+/**
+ * The password of a proxy URL (`http://user:password@proxy:3128`) the agent inherits from the server's environment. It is
+ * not in the agent's `env`, so `secretValues` does not know it, and Vibe's connection errors name the proxy it used.
+ */
+function inheritedProxyPasswords(hostEnv: NodeJS.ProcessEnv): string[] {
+  return Object.entries(hostEnv).flatMap(([key, value]) => (INHERITED_PROXY_KEYS.has(key.toUpperCase()) && typeof value === "string" ? urlPassword(value) : []));
 }
 
 /**

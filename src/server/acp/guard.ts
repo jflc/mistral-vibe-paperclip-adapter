@@ -66,6 +66,11 @@ export interface AcpEvidence {
   /** Vibe says another process holds the session open. */
   sessionBusy: boolean;
   /**
+   * Vibe's own error for the last `session/new|load|resume` it refused (the engine drops `error.data` and codes, so the
+   * result mapper cannot tell a missing login from a crash without it). Cleared once a session is verified.
+   */
+  sessionError: PromptError | null;
+  /**
    * A resume or load failed, or has not been answered, without proof that the
    * session is gone, so no fresh session may follow. It lives here, not in the
    * guard: the engine retries a failed resume with a new agent process, and
@@ -93,6 +98,7 @@ export function createEvidence(): AcpEvidence {
     verifiedSessionId: null,
     missingSessionId: null,
     sessionBusy: false,
+    sessionError: null,
     resumeFailedUnverified: false,
     promptForwarded: false,
     promptBlocked: 0,
@@ -351,11 +357,13 @@ export class AcpWireGuard {
   }
 
   private observeSessionError(pending: Pending, error: Json): void {
-    if (pending.method === "session/new") return;
     const code = finiteNumber(error.code);
     const requested = pending.params.sessionId;
     const data = record(error.data);
     const message = typeof error.message === "string" ? error.message : "";
+    // A login Vibe asks for, or a configuration it rejects, is answered when the session is opened, not at the prompt.
+    this.evidence.sessionError = { code, message, data };
+    if (pending.method === "session/new") return;
     if (code === SESSION_BUSY_CODE) {
       this.evidence.sessionBusy = true;
     } else if (
@@ -417,6 +425,7 @@ export class AcpWireGuard {
     this.evidence.setupFailure = null;
     this.evidence.setupUnanswered = false;
     this.evidence.sessionBusy = false;
+    this.evidence.sessionError = null;
     this.settleResume();
     this.toClient(JSON.stringify(message));
   }

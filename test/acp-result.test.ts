@@ -168,3 +168,47 @@ test("a turn Vibe ended as cancelled on its own is a failure with a code, not an
   assert.equal(mapAcpResult(engine, input({ evidence, deadlineTimedOut: true })).errorCode, "vibe_timeout");
   assert.equal(mapAcpResult({ ...engine, errorCode: "acpx_tool_stalled", errorMessage: "stalled" }, input({ evidence })).errorCode, "acpx_tool_stalled");
 });
+
+test("a structured error Vibe gave when it opened the session is classified, and a run that is not classified keeps the engine's own", () => {
+  const engine: AdapterExecutionResult = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_session_init_failed", errorMessage: "Sign in to Mistral to continue." };
+  const login = createEvidence();
+  login.sessionError = { code: -32000, message: "Sign in to Mistral to continue.", data: null };
+  const out = mapAcpResult(engine, input({ evidence: login, previousSession: null }));
+  assert.deepEqual([out.errorCode, out.errorFamily, out.exitCode], ["vibe_auth_error", "configuration", 1]);
+  assert.equal(out.errorMessage, "Sign in to Mistral to continue.");
+
+  const allowance = createEvidence();
+  allowance.sessionError = { code: -31001, message: "out of allowance", data: { reason: "usage_limit", resetAt: "2027-01-01T00:00:00+00:00" } };
+  const quota = mapAcpResult(engine, input({ evidence: allowance, previousSession: null }));
+  assert.deepEqual([quota.errorCode, quota.errorFamily, quota.retryNotBefore], ["vibe_usage_limit", "provider_quota", "2027-01-01T00:00:00.000Z"]);
+
+  // Any other code says nothing about the cause: the engine's report stands.
+  const crash = createEvidence();
+  crash.sessionError = { code: -32603, message: "internal error", data: null };
+  const unclassified = mapAcpResult(engine, input({ evidence: crash, previousSession: null }));
+  assert.deepEqual([unclassified.errorCode, unclassified.errorFamily ?? null], ["acpx_session_init_failed", null]);
+
+  // A resumed session that Vibe would not open for lack of a login stays stored: nothing proves it is gone.
+  const resumed = mapAcpResult(engine, input({ evidence: login }));
+  assert.equal(resumed.errorCode, "vibe_auth_error");
+  assert.equal(resumed.clearSession, false);
+  assert.deepEqual(resumed.sessionParams, previousSession);
+});
+
+test("a structured refusal Vibe answered before the deadline fired is not replaced by a timeout", () => {
+  const refusal = createEvidence();
+  Object.assign(refusal, {
+    verifiedSessionId: "S1",
+    promptForwarded: true,
+    promptError: { code: -31001, message: "out of allowance", data: { reason: "usage_limit", resetAt: "2027-01-01T00:00:00+00:00" } },
+  });
+  const engine: AdapterExecutionResult = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_prompt_failed", errorMessage: "out of allowance" };
+  const out = mapAcpResult(engine, input({ evidence: refusal, deadlineTimedOut: true }));
+  assert.deepEqual([out.errorCode, out.errorFamily, out.retryNotBefore, out.timedOut], ["vibe_usage_limit", "provider_quota", "2027-01-01T00:00:00.000Z", false]);
+
+  // An error that says nothing about its cause may be what the stop produced: the deadline stays the outcome.
+  const unclassified = createEvidence();
+  Object.assign(unclassified, { verifiedSessionId: "S1", promptForwarded: true, promptError: { code: -32603, message: "interrupted", data: null } });
+  const stopped = mapAcpResult(engine, input({ evidence: unclassified, deadlineTimedOut: true }));
+  assert.deepEqual([stopped.errorCode, stopped.timedOut], ["vibe_timeout", true]);
+});

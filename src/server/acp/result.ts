@@ -68,7 +68,12 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   // timeout would make the host redo a turn whose side effects already happened.
   const answered = engineSucceeded && evidence.verifiedSessionId !== null && evidence.promptForwarded
     && evidence.stopReason !== null && evidence.stopReason !== "cancelled";
-  const deadlineStopped = input.deadlineTimedOut && !answered;
+  // Vibe's structured refusal (usage limit, configuration, credentials) is an answer too: a deadline that fired only
+  // afterwards, during the engine's cleanup, must not replace it (and its reset time) with a timeout.
+  const promptClass = evidence.promptError ? classifyPromptError(evidence.promptError) : null;
+  const sessionClass = evidence.sessionError ? classifyPromptError(evidence.sessionError) : null;
+  const refused = promptClass !== null || sessionClass !== null;
+  const deadlineStopped = input.deadlineTimedOut && !answered && !refused;
 
   if (input.hostCancelled) {
     // A cancel that lands after the turn finished (during the engine's cleanup) leaves the engine's exit code 0; a run
@@ -83,9 +88,13 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
       ? { exitCode: 1, errorCode: "vibe_acp_setup_unanswered", errorMessage: evidence.setupFailure, errorFamily: null }
       : { exitCode: 1, errorCode: "vibe_acp_setup_refused", errorMessage: evidence.setupFailure, errorFamily: "configuration" });
   } else if (evidence.promptError) {
-    const classified = classifyPromptError(evidence.promptError);
-    Object.assign(out, { exitCode: 1 }, classified);
+    Object.assign(out, { exitCode: 1 }, promptClass);
     if (!out.errorMessage) out.errorMessage = evidence.promptError.message;
+  } else if (evidence.sessionError && sessionClass) {
+    // The same codes at session open, where Vibe asks for a login: the engine alone reports `acpx_session_init_failed`
+    // with no family, which the host cannot tell from a crash and may retry.
+    Object.assign(out, { exitCode: 1 }, sessionClass);
+    if (!out.errorMessage) out.errorMessage = evidence.sessionError.message;
   } else if (evidence.stopReason === "max_turn_requests") {
     Object.assign(out, { exitCode: 1, errorCode: "vibe_turn_limit", errorMessage: `Vibe stopped at the turn limit (${config.maxTurns})`, errorFamily: null });
   } else if (evidence.stopReason === "cancelled" && !out.errorCode) {

@@ -272,6 +272,27 @@ test("a session open elsewhere is recorded and not replaced", () => {
   assert.equal(w.toAgent.filter((message) => message.method === "session/new").length, 0);
 });
 
+test("the error that refused a session is kept with its code, and is gone once a session is verified", async () => {
+  const w = wire();
+  const settle = w.agentApplies({ mode: "ask" });
+  w.engine({ id: 1, method: "initialize", params: {} });
+  w.agent({ id: 1, result: { agentInfo: { version: "3.2.8" }, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } });
+  // Vibe asks for a login when the session is opened (-32000), as it does at the prompt.
+  w.engine({ id: 2, method: "session/new", params: { cwd: "/w" } });
+  w.agent({ id: 2, error: { code: -32000, message: "Sign in to Mistral to continue.", data: { reason: "login" } } });
+  assert.deepEqual(w.evidence.sessionError, { code: -32000, message: "Sign in to Mistral to continue.", data: { reason: "login" } });
+  assert.equal(w.evidence.resumeFailedUnverified, false, "a failed new session leaves nothing unproven");
+  // A later agent process of the run opens the session: that, not the earlier refusal, is the outcome.
+  w.engine({ id: 3, method: "session/new", params: { cwd: "/w" } });
+  w.agent({ id: 3, result: { sessionId: "S1" } });
+  for (let i = 0; i < 3; i += 1) {
+    settle();
+    await nextTick();
+  }
+  assert.equal(w.evidence.verifiedSessionId, "S1");
+  assert.equal(w.evidence.sessionError, null);
+});
+
 test("a resumed session is verified under the requested id", async () => {
   const w = wire();
   const settle = w.agentApplies({ mode: "accept-edits" });
