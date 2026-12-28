@@ -114,11 +114,44 @@ function masksFollowing(word: string): boolean {
  */
 const TAIL_MARK = "zqmarkzq";
 
-/** Replaces every known value in one pass, longest first, so that what one replacement wrote is not read by the next. */
-function replaceOnce(list: readonly string[], swap: (value: string) => string): (text: string) => string {
+/**
+ * Replaces every place a known value occurs, in one pass over the text, so that what one replacement wrote is not read
+ * by the next. Values that overlap in the text (`abcd` and `bcdefg` in `abcdefg`) are replaced as one span, the union of
+ * what they match, so a shorter value that starts earlier cannot leave the rest of a longer one behind.
+ * `swap` is given the value that fills the span, when one does, and otherwise the value that ends it.
+ */
+function replaceOnce(list: readonly string[], swap: (filling: string | undefined, last: string) => string): (text: string) => string {
   if (list.length === 0) return (text) => text;
-  const pattern = new RegExp(list.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
-  return (text) => text.replace(pattern, swap);
+  return (text) => {
+    const found: Array<{ start: number; end: number; value: string }> = [];
+    for (const value of list) {
+      for (let at = text.indexOf(value); at !== -1; at = text.indexOf(value, at + 1)) found.push({ start: at, end: at + value.length, value });
+    }
+    if (found.length === 0) return text;
+    // By start, and the longest first at one start: a span is closed by the first match that begins after it ends.
+    found.sort((x, y) => x.start - y.start || y.end - x.end);
+    let out = "";
+    let cursor = 0;
+    for (let index = 0; index < found.length;) {
+      const first = found[index]!;
+      let end = first.end;
+      let filling: string | undefined = first.value;
+      let last = first.value;
+      let next = index + 1;
+      for (; next < found.length && found[next]!.start < end; next += 1) {
+        const match = found[next]!;
+        if (match.end > end) {
+          end = match.end;
+          filling = undefined;
+          last = match.value;
+        }
+      }
+      out += text.slice(cursor, first.start) + swap(filling, last);
+      cursor = end;
+      index = next;
+    }
+    return out + text.slice(cursor);
+  };
 }
 
 /** Keywords the patterns know are short; a longer tail is not searched for, so the search stays cheap for a long credential. */
@@ -163,10 +196,11 @@ export function redactor(secrets: readonly string[]): Redactor {
   const steps = values.filter((value) => !keywords.has(value) || sheltered.includes(value) || tails.has(value));
   const marker = (index: number) => `\u0000${index}\u0000`;
   const tailMarker = (value: string) => `${TAIL_MARK}${marked.indexOf(value)}${TAIL_MARK}`;
-  const swapFor = (value: string) => {
-    const tail = tails.get(value);
-    if (tail !== undefined) return tailMarker(value) + tail;
-    return sheltered.includes(value) ? marker(sheltered.indexOf(value)) : "[redacted]";
+  // A span that ends with a credential whose last word is a keyword keeps that word, whatever else the span covers.
+  const swapFor = (filling: string | undefined, last: string) => {
+    const tail = tails.get(last);
+    if (tail !== undefined) return tailMarker(last) + tail;
+    return filling !== undefined && sheltered.includes(filling) ? marker(sheltered.indexOf(filling)) : "[redacted]";
   };
   const swap = replaceOnce(steps, swapFor);
   const before = sheltered.length === 0
