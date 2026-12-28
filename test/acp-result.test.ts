@@ -73,6 +73,7 @@ test("a turn Vibe answered is not reported as a timeout because the deadline fir
   Object.assign(cut, { verifiedSessionId: "S1", promptForwarded: true, stopReason: "cancelled", promptUsage: usage });
   const stopped = mapAcpResult(ok, input({ evidence: cut, deadlineTimedOut: true }));
   assert.equal(stopped.errorCode, "vibe_timeout", "a turn the deadline stopped is still a timeout");
+  assert.notEqual(stopped.exitCode, 0, "a run reported as timed out must not exit 0");
   assert.equal(stopped.usageComplete, false);
 });
 

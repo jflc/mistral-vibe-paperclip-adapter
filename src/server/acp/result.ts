@@ -45,6 +45,16 @@ function classifyPromptError(error: NonNullable<AcpEvidence["promptError"]>): Pa
 }
 
 /**
+ * Whether the usage of an attempt is complete. Counts Vibe did not report and an interrupted turn (a request may still be
+ * in flight, which Vibe never reports) are not complete; an engine that already marked the usage incomplete decides that itself. The
+ * result and the usage receipts the host reads while the run goes on must agree, so both ask this.
+ */
+export function usageIsComplete(evidence: AcpEvidence, interrupted: boolean): boolean {
+  const counted = evidence.promptUsage !== null && evidence.promptUsage.inputTokens !== null && evidence.promptUsage.outputTokens !== null;
+  return !evidence.promptForwarded || (counted && !interrupted);
+}
+
+/**
  * Applies what the guard saw to the engine's result. The guard's evidence wins
  * over the engine: a run is a success only if Vibe's session was verified, a
  * prompt was forwarded and Vibe answered it.
@@ -65,7 +75,8 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
     // reported as cancelled must not also read as a clean exit.
     Object.assign(out, { exitCode: out.exitCode === 0 ? 1 : out.exitCode, errorCode: "cancelled", errorMessage: "Run cancelled by operator", errorFamily: null, timedOut: false });
   } else if (deadlineStopped) {
-    Object.assign(out, { errorCode: "vibe_timeout", errorMessage: `Vibe timed out after ${config.timeoutSec} seconds`, errorFamily: null, timedOut: true });
+    // As for a cancel: a run reported as timed out must not also read as a clean exit.
+    Object.assign(out, { exitCode: out.exitCode === 0 ? 1 : out.exitCode, errorCode: "vibe_timeout", errorMessage: `Vibe timed out after ${config.timeoutSec} seconds`, errorFamily: null, timedOut: true });
   } else if (evidence.setupFailure) {
     // A Vibe that exited or stayed silent while the policy was applied refused nothing, so it is not reported as a configuration problem.
     Object.assign(out, evidence.setupUnanswered
@@ -136,9 +147,7 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   // Without Vibe's answer to the prompt, what it billed is not known.
   // A stopped turn may have a model request in flight that Vibe never reports.
   const interrupted = input.hostCancelled || deadlineStopped || evidence.stopReason === "cancelled";
-  // Counts Vibe did not report, or an engine that already marked the usage incomplete, are not complete.
-  const counted = evidence.promptUsage !== null && evidence.promptUsage.inputTokens !== null && evidence.promptUsage.outputTokens !== null;
-  out.usageComplete = !evidence.promptForwarded || (counted && !interrupted && out.usageComplete !== false);
+  out.usageComplete = out.usageComplete !== false && usageIsComplete(evidence, interrupted);
 
   // The engine acknowledges a stop when its own agent is gone; leftovers that survived SIGKILL mean the stop is not complete.
   // Only a stop the operator asked for is acknowledged: the engine also sees the deadline as a cancel, which no one requested.

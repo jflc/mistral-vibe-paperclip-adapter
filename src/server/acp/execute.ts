@@ -15,7 +15,7 @@ import { guardedRuntimeFactory, loadCreateAcpRuntime } from "./launch.js";
 import { buildVibeLaunchEnv } from "./launch-env.js";
 import { ensurePrivateStateDir, isSupportedVibeAcpVersion, readAcpSettings, type AcpSettings } from "./settings.js";
 import { hostSecrets, redactDeep, redactedLog, redactor, secretValues } from "./redact.js";
-import { mapAcpResult } from "./result.js";
+import { mapAcpResult, usageIsComplete } from "./result.js";
 import { reapProcessGroups, type ReapReport } from "./reap.js";
 
 const MISTRAL_BILLING = { provider: "mistral", biller: "mistral" } as const;
@@ -171,7 +171,8 @@ function stoppedBeforeStart(timedOut: boolean, timeoutSec: number): AdapterExecu
  * stop is acknowledged only when the host asked for it and every process is gone.
  */
 function stoppedAfterStart(timedOut: boolean, timeoutSec: number, acknowledged: boolean, forced: boolean): AdapterExecutionResult {
-  return stoppedResult(timedOut, timeoutSec, "Run cancelled by operator", !timedOut && acknowledged ? { resultJson: acknowledgedStop(forced) } : {});
+  // A model request may be in flight that nothing reports, so the usage that is not here is not known to be none.
+  return stoppedResult(timedOut, timeoutSec, "Run cancelled by operator", { usageComplete: false, ...(!timedOut && acknowledged ? { resultJson: acknowledgedStop(forced) } : {}) });
 }
 
 /** How the engine reports the run's timeout: it was given none, because the adapter keeps the one deadline itself. */
@@ -322,6 +323,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         },
       });
       const onMeta = ctx.onMeta;
+      const onUsage = ctx.onUsage;
       const engineCtx: AdapterExecutionContext = {
         ...base,
         context,
@@ -332,6 +334,14 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         // The engine masks env values by key name only; a URL password under any other name would reach the host's record of the invocation.
         // The adapter type names the adapter, not a credential: a secret that is also a word in it (`mistral`) must not rename it.
         ...(onMeta ? { onMeta: (meta: Parameters<typeof onMeta>[0]) => onMeta({ ...redactDeep(meta, redact), adapterType: meta.adapterType }) } : {}),
+        // The engine calls the usage of a stopped turn complete when the agent reports a total afterwards; the result says
+        // otherwise, and a receipt the host reads as final must not claim more than the result does.
+        ...(onUsage
+          ? {
+            onUsage: (receipt: Parameters<typeof onUsage>[0]) =>
+              onUsage({ ...receipt, complete: receipt.complete && usageIsComplete(evidence, deadline.signal.aborted || evidence.stopReason === "cancelled") }),
+          }
+          : {}),
         // The agent is started as the leader of its own process group, but the
         // engine reports no group; without it the host can only signal the pid.
         ...(ctx.onSpawn && process.platform !== "win32"

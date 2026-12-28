@@ -442,6 +442,20 @@ test("cancellation during a prompt stops it, reports no replay marker and keeps 
   assert.equal(again.result.errorMessage ?? null, null);
 });
 
+test("the usage receipts the host reads for a cancelled run are incomplete, as its result is", async (t) => {
+  const harness = await makeAcpHarness(t, { graceSec: 2 });
+  const receipts: Array<{ complete: boolean }> = [];
+  const controller = new AbortController();
+  const waiting = runAcp(harness, { runId: "run-1", marker: "HANG", signal: controller.signal, extra: { onUsage: async (receipt: { complete: boolean }) => void receipts.push(receipt) } });
+  for (let i = 0; i < 100 && prompts(await fakeLog(harness)).length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+  controller.abort();
+  const { result } = await waiting;
+  assert.equal(result.usageComplete, false);
+  assert.ok(receipts.length > 0, "the engine reports usage while the turn runs");
+  // A receipt that calls the usage of a stopped turn complete would be read as final, though a request may still be in flight.
+  assert.deepEqual(receipts.filter((receipt) => receipt.complete), []);
+});
+
 test("a resume error that names the session but is not 'not found' keeps the session and sends no second prompt", async (t) => {
   const harness = await makeAcpHarness(t);
   const first = await runAcp(harness, { runId: "run-1" });
@@ -611,6 +625,7 @@ test("an error that surfaces after the host cancelled a run whose agent had star
   assert.equal(result.errorFamily, null);
   assert.equal(result.executionRecovery, undefined);
   assert.equal(result.clearSession, false);
+  assert.equal(result.usageComplete, false, "an agent had started, so what it may have billed is not known to be none");
   assert.equal((result.resultJson as { executionCancellation?: { state?: string } }).executionCancellation?.state, "acknowledged");
   assert.equal(prompts(await fakeLog(harness)).length, 1, "no prompt reached the replacement session");
 });

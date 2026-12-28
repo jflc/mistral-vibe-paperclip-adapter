@@ -14,7 +14,7 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 | Wire guard | `src/server/acp/guard.ts` | Sits on the stdio between the engine and `vibe-acp`. Refuses prompts until mode, model, thinking and max turns are applied (mode, model and thinking are read back; max turns is only accepted or rejected) |
 | Launcher | `src/server/acp/launch.ts`, `launch-env.ts` | Starts the agent detached with run-scoped env through the engine's `spawnAgent` seam |
 | Result mapper | `src/server/acp/result.ts` | Maps ACP outcomes to Paperclip errors, session state and usage completeness |
-| Reaper | `src/server/acp/reap.ts` | SIGTERM, then SIGKILL, of the agent's process group (the engine does not reap tool grandchildren) |
+| Reaper | `src/server/acp/reap.ts` | SIGTERM, then SIGKILL, of the agent's process group (the engine does not reap tool grandchildren). A group that holds only zombies nobody waits for (an init that does not reap) counts as empty on Linux |
 | Probe | `src/server/acp/probe.ts` | `initialize` only: no session, no model call |
 | UI parser | `src/ui-parser.ts` | Browser-safe copy (inlined: the file is served on its own) of the engine's transcript parser (see "Upstream needs") |
 | Dispatch | `src/server/dispatch.ts` | `execute` picks the engine from config |
@@ -61,7 +61,7 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 - Token and price bounds (assessment): **not enforceable** on 3.2.8. `max_price` is rejected by Vibe; `max_tokens` is accepted but not enforced. `maxPrice`/`maxTokens` therefore fail closed at setup (fake + real).
 - Setup that could not be completed: a policy Vibe rejects or reads back differently gives `vibe_acp_setup_refused` / `configuration`; a Vibe that exits or stays silent while the policy is applied gives `vibe_acp_setup_unanswered` with no family, since nothing about the configuration was refused.
 - Structured errors: `-31001` with `data.reason == "usage_limit"` gives `vibe_usage_limit` / `provider_quota` with `retryNotBefore` from `resetAt`; other `-31001` gives `vibe_rate_limited` / `transient_upstream`; `-31002` and `-32000` give configuration-family errors. Real: HTTP 402 gives `vibe_usage_limit`. Real: an HTTP 429 is retried by Vibe with backoff and ends at the single deadline as `vibe_timeout` (documented limitation).
-- Usage accounting: fake tests cover identical token counts across turns, cancelled runs and incomplete usage; `usageComplete` is true only when Vibe's prompt result carried both input and output token counts, the engine did not mark the usage incomplete and the run was not interrupted (an empty `usage: {}` is incomplete). Real `basic`: usage from the prompt result (64 in / 12 out).
+- Usage accounting: fake tests cover identical token counts across turns, cancelled runs and incomplete usage; `usageComplete` is true only when Vibe's prompt result carried both input and output token counts, the engine did not mark the usage incomplete and the run was not interrupted (an empty `usage: {}` is incomplete). The usage receipts the engine reports to the host while the run goes on are held to the same rule, so a stopped turn is never called complete there (fake test). Real `basic`: usage from the prompt result (64 in / 12 out).
 - Mistral billing identity: provider and biller `mistral`; `billingType` is `metered_api` when `config.env.MISTRAL_API_KEY` is non-empty and `unknown` otherwise. The SDK has no Mistral entry, so subscription billing identity is **not** established.
 - Timeout reporting: the engine runs without a timer of its own, so the adapter rewrites its "timeout: none" log line and `resultJson.adapterExecutionTimeout` to the configured `timeoutSec`, and passes `adapterType` so the invocation record names this adapter.
 - Safe readiness probe: `testEnvironment` under ACP runs an `initialize`-only probe (no session, no model call) and reports version and capabilities. It uses the `PATH` and `HOME` the agent is configured with (host values only as defaults) and starts the agent in a throwaway `VIBE_HOME` unless the home it would use already exists, whether an agent's dedicated home or one the operator named (Vibe writes its log, history and trust list into its home as it starts, and a diagnostic must not create a home: not the host's `~/.vibe`, not a dedicated home that the first run has yet to create, not a configured one that is not there yet), refuses the environment keys a run refuses, warns on `auto-approve` and notes that `trustWorkspace` is not applied over ACP. It reports authentication as "not checked".
@@ -69,8 +69,8 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 
 ### 5. Evidence
 
-- `npm run check` (typecheck, 387 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
-- Fake tests: `test/acp-guard.test.ts` (30), `test/acp-execute.test.ts` (84), `test/acp-launch.test.ts` (10), `test/acp-contract.test.ts` (12), `test/acp-result.test.ts` (12), `test/acp-settings.test.ts` (7), `test/acp-probe.test.ts` (5).
+- `npm run check` (typecheck, 391 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
+- Fake tests: `test/acp-guard.test.ts` (30), `test/acp-execute.test.ts` (86), `test/acp-launch.test.ts` (10), `test/acp-contract.test.ts` (12), `test/acp-result.test.ts` (12), `test/acp-settings.test.ts` (7), `test/acp-probe.test.ts` (5), `test/acp-reap.test.ts` (2).
 - Real run: `test/real/acp-real-vibe.ts`, all scenarios pass (basic, policy, limits, tools, mcp, mcp-config, recovery, overlap, cancel, timeout, errors, home). Reproduce (needs `vibe-acp` 3.2.8 on `PATH`; the scrubbed environment is deliberate because the engine and Vibe read credentials from it):
 
   ```bash
@@ -130,7 +130,7 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 
 Counted from source lines:
 
-- Added for ACP: about 2,000 lines under `src/server/acp/` (guard 529, redact 453, executor 417, result 169, launch 158, settings 110, probe 85, reap 41, launch-env 38), a vendored 183-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (about 2,000 source lines added in total).
+- Added for ACP: about 2,000 lines under `src/server/acp/` (guard 529, redact 488, executor 427, result 180, launch 158, settings 115, probe 85, reap 77, launch-env 38), a vendored 183-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (about 2,000 source lines added in total).
 - CLI code that ACP could replace if the CLI were retired: execute (432), retry (184), parse (154), runtime (123), cancellation (155): about 1,050 lines. Skills, home and session-state code (about 1,600 lines) is shared and stays.
 - So **while both engines exist the cost is purely additive (about +2,000 lines of source and about +2,200 of tests, fixtures and real-Vibe scripts)**. If the CLI were retired the source would be roughly neutral, not smaller, because the guard, launcher and reaper replace the CLI's own process, retry and parsing code.
 - Added coupling: a pinned SDK/`acpx` pair and the Vibe ACP wire behavior (error codes, `set_config_option` names and string-typed values, `VIBE_*` env layer). Each Vibe minor release needs a rerun of `test/real/` (a few minutes, local only).
