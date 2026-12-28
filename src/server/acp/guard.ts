@@ -40,6 +40,11 @@ export interface GuardPolicy {
   resumeOnly?: string;
   /** Bound on one guard request to Vibe. */
   requestTimeoutMs?: number;
+  /**
+   * Removes the run's credentials from Vibe's error text. It is applied before the text is cut to its
+   * reported length: a credential that the cut halves no longer matches, and its start would be reported.
+   */
+  redact?: (text: string) => string;
 }
 
 export interface PromptError {
@@ -145,6 +150,22 @@ export class LineSplitter {
       if (line.trim()) this.onLine(line);
     }
     this.rest += text.slice(start);
+  }
+
+  /**
+   * The stream ended: a last line that has no newline is delivered when it is complete JSON. A line that a dying
+   * writer cut short does not parse and is dropped, not forwarded as if it were a message.
+   */
+  end(): void {
+    const line = this.rest + this.decoder.end();
+    this.rest = "";
+    if (!line.trim()) return;
+    try {
+      JSON.parse(line);
+    } catch {
+      return;
+    }
+    this.onLine(line);
   }
 }
 
@@ -391,7 +412,9 @@ export class AcpWireGuard {
       const response = await this.guardRequest("session/set_config_option", { sessionId, configId: step.configId, value: step.value });
       const error = record(response.error);
       if (error) {
-        const detail = String(error.message ?? "error").slice(0, 200);
+        // Redact before the cut: a credential that straddles it would be halved, and the half no longer matches.
+        const message = String(error.message ?? "error");
+        const detail = (policy.redact ? policy.redact(message) : message).slice(0, 200);
         // A Vibe that exited or did not answer in time rejected nothing: that is not a statement about the configuration.
         return response.unanswered === true
           ? { reason: `Vibe did not answer ${step.configId}=${step.value}: ${detail}`, unanswered: true }
@@ -437,6 +460,10 @@ export class AcpWireGuard {
         message: typeof error.message === "string" ? error.message : "",
         data: record(error.data),
       };
+      // The last answer decides here too: the stop reason and the counts of an earlier prompt are not this one's, and
+      // would make the failed turn look answered and its usage complete.
+      this.evidence.stopReason = null;
+      this.evidence.promptUsage = null;
       return;
     }
     const result = record(message.result);
@@ -491,7 +518,10 @@ export function interpose(child: ChildProcess, policy: GuardPolicy, evidence: Ac
   agentIn.on("error", () => {});
   agentOut.on("error", () => clientOut.end());
   agentOut.on("data", (chunk) => fromAgent.push(chunk));
-  agentOut.on("end", () => clientOut.end());
+  agentOut.on("end", () => {
+    fromAgent.end();
+    clientOut.end();
+  });
   child.once("exit", () => guard.close());
   Object.defineProperty(child, "stdin", { value: clientIn, configurable: true });
   Object.defineProperty(child, "stdout", { value: clientOut, configurable: true });

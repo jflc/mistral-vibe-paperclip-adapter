@@ -69,8 +69,8 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 
 ### 5. Evidence
 
-- `npm run check` (typecheck, 376 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
-- Fake tests: `test/acp-guard.test.ts` (27), `test/acp-execute.test.ts` (79), `test/acp-launch.test.ts` (10), `test/acp-contract.test.ts` (12), `test/acp-result.test.ts` (11), `test/acp-settings.test.ts` (6), `test/acp-probe.test.ts` (4).
+- `npm run check` (typecheck, 383 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
+- Fake tests: `test/acp-guard.test.ts` (30), `test/acp-execute.test.ts` (82), `test/acp-launch.test.ts` (10), `test/acp-contract.test.ts` (12), `test/acp-result.test.ts` (11), `test/acp-settings.test.ts` (6), `test/acp-probe.test.ts` (5).
 - Real run: `test/real/acp-real-vibe.ts`, all scenarios pass (basic, policy, limits, tools, mcp, mcp-config, recovery, overlap, cancel, timeout, errors, home). Reproduce (needs `vibe-acp` 3.2.8 on `PATH`; the scrubbed environment is deliberate because the engine and Vibe read credentials from it):
 
   ```bash
@@ -124,12 +124,13 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 14. Clearing `model` or `thinking` on an agent does not revert a session that is resumed: the guard sets them only when they are configured, and neither is part of the engine's session fingerprint, so a session keeps the value it was last given until a fresh one starts (unverified against a real Vibe).
 15. The engine renders `promptTemplate` without `context.paperclipWorkspace` and `context.paperclipWorkspaces`, which the adapter withholds so the engine runs in the configured `cwd`: a template that reads them renders empty where the CLI engine renders them.
 16. The agent started by the shared engine inherits only an allowlist of the Paperclip server's environment (`PATH`, `HOME`, locale, temporary and XDG directories, certificate and proxy variables) plus the agent's own `env`, where the CLI engine inherits the server's whole environment. A provider key that only the server's environment holds (a `MISTRAL_API_KEY` set for the Paperclip process, say) reaches the CLI but not `vibe-acp`, so switching an agent to the ACP engine can lose authentication without any message. Put such a key in the agent's `env` as a secret reference.
+17. The engine appends the agent's stderr to `vibe-acp-state/<company>/<agent>/run-stderr/<runId>.log` and never removes it. The adapter redacts that file after each run (and removes it if it cannot be rewritten), but it does not prune old ones, so the directory grows by one file per run that wrote to stderr.
 
 ## Net maintenance burden (estimate)
 
 Counted from source lines:
 
-- Added for ACP: about 1,900 lines under `src/server/acp/` (guard 499, redact 443, executor 409, result 169, launch 158, settings 110, probe 81, reap 41, launch-env 38), a vendored 183-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (about 2,000 source lines added in total).
+- Added for ACP: about 2,000 lines under `src/server/acp/` (guard 529, redact 453, executor 417, result 169, launch 158, settings 110, probe 85, reap 41, launch-env 38), a vendored 183-line UI parser inlined in `src/ui-parser.ts`, and small edits to config, session codec, dispatch and `test.ts` (about 2,000 source lines added in total).
 - CLI code that ACP could replace if the CLI were retired: execute (432), retry (184), parse (154), runtime (123), cancellation (155): about 1,050 lines. Skills, home and session-state code (about 1,600 lines) is shared and stays.
 - So **while both engines exist the cost is purely additive (about +2,000 lines of source and about +2,200 of tests, fixtures and real-Vibe scripts)**. If the CLI were retired the source would be roughly neutral, not smaller, because the guard, launcher and reaper replace the CLI's own process, retry and parsing code.
 - Added coupling: a pinned SDK/`acpx` pair and the Vibe ACP wire behavior (error codes, `set_config_option` names and string-typed values, `VIBE_*` env layer). Each Vibe minor release needs a rerun of `test/real/` (a few minutes, local only).

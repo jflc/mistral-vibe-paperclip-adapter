@@ -273,6 +273,50 @@ test("structured prompt errors, usage and cost are kept from the wire", async ()
   assert.deepEqual([w.evidence.stopReason, w.evidence.promptUsage], ["end_turn", { inputTokens: 10, outputTokens: 2, totalTokens: 12 }]);
 });
 
+test("a prompt that fails after an answered one does not keep the earlier stop reason and usage", async () => {
+  const w = wire();
+  const settle = w.agentApplies({ mode: "accept-edits" });
+  await establish(w);
+  for (let i = 0; i < 3; i += 1) {
+    settle();
+    await nextTick();
+  }
+  w.engine({ id: 3, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  w.agent({ id: 3, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } } });
+  w.engine({ id: 4, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  w.agent({ id: 4, error: { code: -31001, message: "rate limited" } });
+  assert.equal(w.evidence.promptError?.code, -31001);
+  assert.equal(w.evidence.stopReason, null, "the failed prompt was not answered");
+  assert.equal(w.evidence.promptUsage, null, "its usage is not the earlier prompt's");
+});
+
+test("a last line without a newline is delivered at the end of the stream when it is complete JSON, and dropped when it was cut short", () => {
+  const lines: string[] = [];
+  const splitter = new LineSplitter((line) => lines.push(line));
+  splitter.push('{"id":1}\n{"id":2,"result":{"x":"é€"}}');
+  assert.deepEqual(lines, ['{"id":1}']);
+  splitter.end();
+  assert.deepEqual(lines, ['{"id":1}', '{"id":2,"result":{"x":"é€"}}']);
+  splitter.end();
+  assert.equal(lines.length, 2, "delivered once");
+
+  const cut: string[] = [];
+  const dying = new LineSplitter((line) => cut.push(line));
+  dying.push(Buffer.from('{"id":3,"result":{"x":"par'));
+  dying.end();
+  assert.deepEqual(cut, [], "a line a dying writer cut short is not a message");
+});
+
+test("the engine receives an answer that the agent wrote without a final newline before its stdout ended", async () => {
+  const child = spawn(process.execPath, ["-e", 'process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { agentInfo: { version: "3.2.8" } } }))'], { stdio: ["pipe", "pipe", "ignore"] });
+  const evidence = createEvidence();
+  interpose(child, policy, evidence);
+  child.stdin!.on("error", () => {});
+  const chunks: Buffer[] = [];
+  for await (const chunk of child.stdout!) chunks.push(chunk as Buffer);
+  assert.match(Buffer.concat(chunks).toString(), /"id":1/);
+});
+
 test("permission requests are counted and forwarded untouched, and non-JSON lines pass through", () => {
   const w = wire();
   w.agent({ id: 1000, method: "session/request_permission", params: {} });

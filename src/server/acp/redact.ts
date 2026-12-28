@@ -104,13 +104,10 @@ function masksFollowing(word: string): boolean {
 }
 
 /**
- * Stands in for a credential whose last word is a keyword. It is made of word characters, so the patterns see a flag
- * (`--<marker>credentials value`) and a `key=value` name as they would see the credential, which a control character would break.
- */
-
-/**
- * A stand-in word that no known value is part of: a later replacement of a short known value (`mark`) would otherwise
- * rewrite the stand-in an earlier step put in, and the credential's end would be written out. Chosen per redactor.
+ * The stand-in for a credential whose last word is a keyword. It is made of word characters, so the patterns see a flag
+ * (`--<marker>credentials value`) and a `key=value` name as they would see the credential, which a control character
+ * would break. It is a word that no known value is part of: a later replacement of a short known value (`mark`) would
+ * otherwise rewrite the stand-in an earlier step put in, and the credential's end would be written out. Chosen per redactor.
  */
 function pickTailMark(values: readonly string[], count: number): string {
   for (let attempt = 0; ; attempt += 1) {

@@ -42,7 +42,9 @@ export async function probeAcpInitialize(
   const outcome = await new Promise<AcpProbe>((resolve) => {
     let stderr = "";
     let drainTimer: NodeJS.Timeout | undefined;
+    let done = false;
     const finish = (value: AcpProbe) => {
+      done = true;
       clearTimeout(timer);
       clearTimeout(drainTimer);
       resolve(value);
@@ -56,7 +58,8 @@ export async function probeAcpInitialize(
     // `exit` can come before the agent's last output was read: report on `close`,
     // and on `exit` only when something else still holds the pipes open.
     child.once("exit", (code) => {
-      drainTimer = setTimeout(() => exited(code), EXIT_DRAIN_MS);
+      // Once answered, the agent's exit (it follows the reaping below) has nothing left to report.
+      if (!done) drainTimer = setTimeout(() => exited(code), EXIT_DRAIN_MS);
     });
     child.once("close", exited);
     agentErr.setEncoding("utf8");
@@ -73,6 +76,7 @@ export async function probeAcpInitialize(
       }
     });
     agentOut.on("data", (chunk: Buffer) => lines.push(chunk));
+    agentOut.on("end", () => lines.end());
     agentIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "paperclip-vibe-environment-test", version: "0" } } })}\n`);
   });
   agentIn.end();

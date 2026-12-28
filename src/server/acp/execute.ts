@@ -96,12 +96,15 @@ async function scrubRunStderr(stateDir: string, runId: string, redact: (text: st
   await fs.writeFile(file, clean, { mode: 0o600 }).catch(() => fs.rm(file, { force: true })).catch(() => {});
 }
 
-function engineConfig(config: VibeAdapterConfig, settings: AcpSettings): Record<string, unknown> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(config.env)) {
+/** Refuses the environment keys Paperclip manages, as the CLI engine does before it creates anything. */
+function assertNoManagedEnv(config: Pick<VibeAdapterConfig, "env">): void {
+  for (const key of Object.keys(config.env)) {
     if (isForbiddenConfigEnvKey(key)) throw new Error(`Environment variable ${key} is managed by Paperclip`);
-    env[key] = value;
   }
+}
+
+function engineConfig(config: VibeAdapterConfig, settings: AcpSettings): Record<string, unknown> {
+  const env: Record<string, string> = { ...config.env };
   env.VIBE_HOME = config.vibeHome;
   // An allowlist, never a spread of ctx.config: `agent` means a Vibe profile
   // here but an ACP agent id in the engine, and the engine's own policy,
@@ -225,6 +228,8 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
   const leftovers: ReapReport = { found: 0, forced: 0, survivors: 0 };
   try {
     if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
+    // Before anything is created: a run that cannot start leaves nothing behind (the state directory, the home and the skill links).
+    assertNoManagedEnv(config);
     await ensureAbsoluteDirectory(config.cwd);
     await ensurePrivateStateDir(settings.stateDir);
     // Before any Vibe process, so none runs in a home that is not yet private.
@@ -302,6 +307,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
             maxTurns: config.maxTurns,
             requiresMcp: hasMcp,
             isSupportedVersion: isSupportedVibeAcpVersion,
+            redact,
             // Params without a session id (nothing to resume by) are as good as none: the engine's own record must not be reopened for them.
             refuseResume: typeof stored?.acpSessionId !== "string",
             // Paperclip's session is the only one that may be reopened: the engine's own record of a run under another configuration is not.

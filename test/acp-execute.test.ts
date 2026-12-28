@@ -176,6 +176,32 @@ test("a mode that Vibe does not apply refuses setup before any prompt", async (t
   assert.equal(prompts(await fakeLog(harness)).length, 0);
 });
 
+test("Vibe's rejection text is redacted before it is cut for the report, so a credential at the cut is not halved", async (t) => {
+  // The fake echoes the configured model in its rejection: its text is 33 characters of prefix, then the model, so the credential straddles the 200th character.
+  const secret = "ZETA-s3cr3t-0123456789";
+  const harness = await makeAcpHarness(t, { model: `${"m".repeat(160)}${secret}` }, { MY_API_TOKEN: secret });
+  const { result, logs } = await runAcp(harness);
+  assert.equal(result.errorCode, "vibe_acp_setup_refused");
+  assert.match(String(result.errorMessage), /Vibe rejected model=/);
+  for (const piece of [secret, "ZETA", "s3cr3t"]) {
+    assert.ok(!String(result.errorMessage).includes(piece), `${piece} in the error message`);
+    assert.ok(!logs.join("").includes(piece), `${piece} in the logs`);
+    assert.ok(!JSON.stringify(result).includes(piece), `${piece} in the result`);
+  }
+});
+
+test("a run that cannot start because of a managed environment key creates no state directory, home or skill link", async (t) => {
+  const harness = await makeAcpHarness(t, { vibeHome: "" }, { PAPERCLIP_API_KEY: "x-managed-key-1234" });
+  const { result, logs } = await runAcp(harness);
+  assert.equal(result.errorCode, "vibe_adapter_setup_error");
+  assert.match(String(result.errorMessage), /PAPERCLIP_API_KEY is managed by Paperclip/);
+  assert.ok(!String(result.errorMessage).includes("x-managed-key-1234"));
+  const created = await fs.readdir(path.join(harness.root, "paperclip"), { recursive: true }).catch(() => [] as string[]);
+  assert.deepEqual(created, [], "nothing was created below the instance directory");
+  assert.ok(!logs.join("").includes("Using dedicated Vibe home"));
+  assert.equal((await fakeLog(harness)).length, 0, "no agent was started");
+});
+
 test("a rejected max_turns, an unknown model and a missing capability each refuse setup", async (t) => {
   for (const [env, overrides, message] of [
     [{ FAKE_REJECT_MAX_TURNS: "1" }, {}, /max_turns/],

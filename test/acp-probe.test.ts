@@ -45,3 +45,12 @@ test("an agent that Node could not give pipes (out of file descriptors) is repor
   const probe = await probeAcpInitialize("vibe-acp", os.tmpdir(), {}, 3_000, (text) => text, start);
   assert.deepEqual(probe, { ok: false, error: "spawn vibe-acp EMFILE" });
 });
+
+test("an answer to initialize that has no final newline is read when the agent's stdout ends", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vibe-probe-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const script = path.join(dir, "no-newline");
+  await fs.writeFile(script, `#!/bin/sh\nread line\nprintf '%s' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"3.2.8"}}}'\nexit 0\n`, { mode: 0o755 });
+  const probe = await probeAcpInitialize(script, dir, { PATH: process.env.PATH ?? "" }, 5_000, (text) => text);
+  assert.deepEqual(probe, { ok: true, result: { agentInfo: { version: "3.2.8" } } });
+});
