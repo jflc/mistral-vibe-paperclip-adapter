@@ -1150,6 +1150,7 @@ export async function syncSkillsForRun(
   configValue: Record<string, unknown>,
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
   scope: SkillSyncScope,
+  signal?: AbortSignal,
 ): Promise<void> {
   const config = readConfig(configValue, scope);
   // Skill sync would otherwise create an absent default home with the umask's mode.
@@ -1160,7 +1161,7 @@ export async function syncSkillsForRun(
     const applied = await applySkills(loaded);
     warnings = [...loaded.warnings, ...applied.warnings];
     return evaluateRunPostCondition(loaded, applied, warnings);
-  });
+  }, signal);
   // Log after releasing the lock: onLog can call back into the host, which
   // may synchronize skills again for the same vibeHome.
   for (const warning of warnings) {

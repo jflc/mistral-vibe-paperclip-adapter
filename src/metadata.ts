@@ -32,5 +32,7 @@ Core fields:
 - disabledTools (string array, optional): deny-list applied after enabledTools.
 - env (object, optional): additional environment variables. Secrets must be secret references, never prompt text.
 - trustWorkspace (boolean, optional): pass --trust for this invocation, default true. Only enable for dedicated automation workspaces.
+- executionEngine (select, optional): "cli" (default) or "acp-experimental", an opt-in prototype that runs vibe-acp through the shared Paperclip ACP engine. It refuses smart-approve, maxPrice, maxTokens and agent, and does not apply trustWorkspace. See docs/acp-prototype.md.
+- acpCommand (string, optional): vibe-acp executable for the experimental engine, default "vibe-acp".
 
 Sessions are resumed only when both cwd and vibeHome match the stored session. Paperclip skills are symlinked into vibeHome/skills and reconciled from a per-agent state file: removed when they leave the catalog, repointed when their source changes, and never overwritten when a user-owned entry occupies the name. Leave vibeHome unset for a dedicated per-agent home.`;

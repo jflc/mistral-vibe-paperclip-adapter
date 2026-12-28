@@ -793,6 +793,52 @@ test("the mutex serializes one home and parallelizes distinct homes", async () =
   assert.equal(max(), 2);
 });
 
+test("a waiter that is aborted stops waiting without running, and later waiters stay behind the real holder", async () => {
+  const home = "/tmp/mutex-test-home-abort";
+  const order: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const holder = withSkillSyncLock(home, async () => {
+    order.push("holder start");
+    await held;
+    order.push("holder end");
+  });
+  // Each caller resolves its lock key before it queues, so they are started one after the other to queue in this order.
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
+  await settle();
+  const controller = new AbortController();
+  const aborted = withSkillSyncLock(home, async () => void order.push("aborted ran"), controller.signal);
+  await settle();
+  const later = withSkillSyncLock(home, async () => void order.push("later ran"));
+  await settle();
+  controller.abort(new Error("run stopped"));
+  await assert.rejects(aborted, /run stopped/);
+  await settle();
+  assert.deepEqual(order, ["holder start"], "the later waiter does not overtake the holder because an earlier waiter left");
+  release();
+  await Promise.all([holder, later]);
+  assert.deepEqual(order, ["holder start", "holder end", "later ran"]);
+});
+
+test("a signal that is already aborted never runs the section and leaves the home free; a section that has started always completes", async () => {
+  const home = "/tmp/mutex-test-home-abort-started";
+  const before = new AbortController();
+  before.abort(new Error("already stopped"));
+  let ran = false;
+  await assert.rejects(withSkillSyncLock(home, async () => void (ran = true), before.signal), /already stopped/);
+  assert.equal(ran, false);
+  const during = new AbortController();
+  const result = await withSkillSyncLock(home, async () => {
+    during.abort(new Error("stopped mid-sync"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return "completed";
+  }, during.signal);
+  assert.equal(result, "completed", "a sync that started is never abandoned halfway");
+  assert.equal(await withSkillSyncLock(home, async () => "free"), "free");
+});
+
 test("prunes stale links even when the catalog contains an unrelated unsafe runtime name", async (t) => {
   const value = await fixture(t);
   await syncSkills(value.ctx, [EXTRA_KEY]);

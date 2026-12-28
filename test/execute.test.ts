@@ -254,6 +254,21 @@ test("resumes only in the same cwd and Vibe home", async (t) => {
   assert.equal(mismatched.args.includes("--resume"), false);
 });
 
+test("never resumes a session that the experimental ACP engine stored", async (t) => {
+  const harness = await makeHarness(t);
+  const acpParams = { runtimeSessionName: "acpx:v2:x", acpSessionId: "123e4567-e89b-42d3-a456-426614174000", agent: "custom", cwd: harness.cwd };
+  const { ctx } = makeContext(harness, acpParams);
+  // A host also stores the display id in the legacy field.
+  ctx.runtime.sessionId = "123e4567-e89b-42d3-a456-426614174000";
+  const result = await execute(ctx);
+  assert.equal(result.errorMessage, null);
+  const [run] = await captures(harness);
+  assert.ok(run);
+  assert.equal(run.args.includes("--resume"), false);
+  assert.equal(run.args.includes("--session-id"), true);
+  assert.notEqual(result.sessionId, "123e4567-e89b-42d3-a456-426614174000");
+});
+
 test("retries a missing resumed session with a fresh managed UUID", async (t) => {
   const harness = await makeHarness(t, {}, { FAKE_UNKNOWN_SESSION: "1" });
   const stale = staleSession(harness);

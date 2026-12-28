@@ -5,12 +5,12 @@ import { runningProcesses, signalRunningProcess } from "@paperclipai/adapter-uti
 export type SpawnMeta = Parameters<NonNullable<AdapterExecutionContext["onSpawn"]>>[0];
 export type SpawnCallback = NonNullable<AdapterExecutionContext["onSpawn"]>;
 
-const GROUP_POLL_MS = 25;
+export const GROUP_POLL_MS = 25;
 /** How long past the grace period to wait for a SIGKILLed group to disappear. */
-const KILL_CONFIRM_MS = 2_000;
+export const KILL_CONFIRM_MS = 2_000;
 
 /** Whether the process group still has a member. EPERM counts as alive. */
-function groupAlive(processGroupId: number): boolean {
+export function groupAlive(processGroupId: number): boolean {
   try {
     process.kill(-processGroupId, 0);
     return true;
@@ -19,7 +19,7 @@ function groupAlive(processGroupId: number): boolean {
   }
 }
 
-function signalGroup(processGroupId: number, signal: NodeJS.Signals): void {
+export function signalGroup(processGroupId: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-processGroupId, signal);
   } catch {
