@@ -3,9 +3,10 @@
 //
 //   env -i PATH="$PATH" HOME="$(mktemp -d)" node_modules/.bin/tsx test/real/acp-real-vibe.ts [scenario-substring]
 //
-// The scratch directory is removed afterwards. Real Vibe leaves read-only files, so cleanup makes them writable first.
+// The scratch directory is removed afterwards (`KEEP_REAL=1` keeps it). Real Vibe leaves read-only files, so cleanup makes them writable first.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
+import { rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +30,14 @@ const hash = (token: string) => `sha256:${crypto.createHash("sha256").update(`Be
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "vibe-acp-real-"));
 process.env.PAPERCLIP_HOME = path.join(root, "paperclip");
 const children: ChildProcess[] = [];
+// On every way out, a scenario that throws included: the fake servers and the scratch directory must not outlive the script.
+// `KEEP_REAL=1` keeps the directory to look at what the run left.
+process.on("exit", () => {
+  for (const child of children) child.kill();
+  if (keep) return console.log(`kept ${root}`);
+  spawnSync("chmod", ["-R", "u+rwX", root]);
+  rmSync(root, { recursive: true, force: true });
+});
 const serve = async (script: string, ...args: string[]) => {
   const child = spawn(process.execPath, [path.join(HERE, script), "0", ...args], { stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
@@ -122,6 +131,10 @@ if (wanted("limits")) {
     const refused = await run(unsupported, "hi");
     check(`limits: ${label} fails closed`, refused.result.errorCode === "vibe_adapter_setup_error", String(refused.result.errorMessage).slice(0, 80));
   }
+  // Vibe takes any thinking value and reads it back, so only the levels it offers tell a typo from a level.
+  const typo = await run(await scenario("limits-thinking", { thinking: "hgih" }), "hi");
+  const sent = (await modelRequests()).filter((entry) => entry.reasoning_effort === "hgih");
+  check("limits: a thinking level Vibe does not offer fails closed and never reaches the model", typo.result.errorCode === "vibe_acp_setup_refused" && sent.length === 0, `${typo.result.errorCode}: ${String(typo.result.errorMessage).slice(0, 80)}`);
 }
 
 if (wanted("tools")) {
@@ -246,9 +259,6 @@ if (wanted("home")) {
   check("home: a dedicated home is created private for the run", mode !== undefined && (mode & 0o077) === 0, `mode=${mode?.toString(8)} error=${String(dedicatedRun.result.errorMessage ?? "").slice(0, 60)}`);
 }
 
-for (const child of children) child.kill();
-spawnSync("chmod", ["-R", "u+rwX", root]);
-await fs.rm(root, { recursive: true, force: true });
 const failed = results.filter((entry) => !entry.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
 process.exit(failed.length > 0 ? 1 : 0);

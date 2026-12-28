@@ -70,7 +70,7 @@ const modes = ["ask", "accept-edits", "auto-approve"];
 const options = (s) => [
   { id: "mode", name: "Session Mode", category: "mode", type: "select", currentValue: s.mode, options: modes.map((value) => ({ value, name: value })) },
   { id: "model", name: "Model", category: "model", type: "select", currentValue: s.model, options: ["mistral-large", "mistral-small"].map((value) => ({ value, name: value })) },
-  { id: "thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: s.thinking, options: ["low", "medium", "high"].map((value) => ({ value, name: value })) },
+  { id: "thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: s.thinking, options: [...new Set(["low", "medium", "high", s.thinking])].map((value) => ({ value, name: value })) },
 ];
 const fail = (id, code, message, data = null) => send({ id, error: { code, message, data } });
 const update = (sessionId, payload) => send({ method: "session/update", params: { sessionId, update: payload } });
@@ -180,8 +180,10 @@ function handle(message) {
         save(session);
         return send({ id, result: { configOptions: options(session) } });
       }
-      const allowed = { mode: modes, model: ["mistral-large", "mistral-small"], thinking: ["low", "medium", "high"] }[params.configId];
-      if (!allowed || !allowed.includes(params.value)) return fail(id, -32602, `Unsupported config option ${params.configId}='${params.value}'`);
+      const allowed = { mode: modes, model: ["mistral-large", "mistral-small"] }[params.configId];
+      // As the real Vibe 3.2.8: any thinking value is taken, and it is listed among the levels afterwards.
+      const accepted = params.configId === "thinking" ? typeof params.value === "string" : allowed?.includes(params.value);
+      if (!accepted) return fail(id, -32602, `Unsupported config option ${params.configId}='${params.value}'`);
       if (!(params.configId === "mode" && process.env.FAKE_STALE_MODE)) session[params.configId] = params.value;
       save(session);
       return send({ id, result: { configOptions: options(session) } });

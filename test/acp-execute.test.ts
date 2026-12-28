@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { hostSecrets, redactedLog, redactLine, redactor, secretValues } from "../src/server/acp/redact.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
-import { FAKE_ACP, fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
+import { FAKE_ACP, fakeLog, makeAcpHarness, prompts, runAcp, spawns } from "./helpers/acp-harness.js";
 
 const acpOf = (result: { resultJson?: Record<string, unknown> | null }) => (result.resultJson as { acp: Record<string, unknown> }).acp;
 const sessionIdOf = (result: { sessionParams?: Record<string, unknown> | null }) => String(result.sessionParams?.acpSessionId);
@@ -41,6 +41,16 @@ test("a fresh run applies and reads back the policy before the prompt is forward
   assert.deepEqual({ mode: prompt?.mode, maxTurns: prompt?.maxTurns, model: prompt?.model, thinking: prompt?.thinking }, { mode: "ask", maxTurns: 7, model: "mistral-small", thinking: "low" });
   assert.equal(result.provider, "mistral");
   assert.equal(result.billingType, "metered_api");
+});
+
+test("a thinking level that Vibe does not offer fails closed before any prompt, though Vibe would take it", async (t) => {
+  const harness = await makeAcpHarness(t, { thinking: "hgih" });
+  const { result } = await runAcp(harness);
+  assert.equal(result.errorCode, "vibe_acp_setup_refused");
+  assert.equal(result.errorFamily, "configuration");
+  assert.match(String(result.errorMessage), /Vibe offers thinking low, medium, high, not hgih/);
+  assert.equal(prompts(await fakeLog(harness)).length, 0, "nothing reached the model");
+  assert.equal(acpOf(result).promptForwarded, false);
 });
 
 test("the host's cancellation opt-in is made once per run, not again by the engine for each attempt", async (t) => {

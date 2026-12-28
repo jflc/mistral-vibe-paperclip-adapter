@@ -174,6 +174,26 @@ export function acpAgentVersion(result: Record<string, unknown> | null): string 
   return typeof version === "string" ? version : null;
 }
 
+/**
+ * The values a select option offers, with grouped options flattened. Null when the option is absent or lists none, so
+ * that an agent that does not advertise its choices is not refused for it.
+ */
+function offeredValues(configOptions: unknown, configId: string): string[] | null {
+  if (!Array.isArray(configOptions)) return null;
+  const values: string[] = [];
+  const collect = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      const option = record(item);
+      if (!option) continue;
+      if (typeof option.value === "string") values.push(option.value);
+      else collect(option.options);
+    }
+  };
+  collect(configOptions.map(record).find((option) => option?.id === configId)?.options);
+  return values.length > 0 ? values : null;
+}
+
 /** What the prototype requires of `initialize`: a verified version and the capabilities it uses. Null when satisfied. */
 export function checkInitializeResult(
   result: Record<string, unknown> | null,
@@ -383,7 +403,7 @@ export class AcpWireGuard {
     const result = record(message.result);
     const sessionId = pending.method === "session/new" ? result?.sessionId : pending.params.sessionId;
     if (typeof sessionId !== "string" || !sessionId) return this.refuse(message.id, "Vibe returned no session id");
-    const failure = await this.enforce(sessionId);
+    const failure = await this.enforce(sessionId, result?.configOptions);
     if (failure) {
       // A resume the guard itself refused did not prove the session gone either.
       this.markResumeUnverified(pending);
@@ -401,8 +421,11 @@ export class AcpWireGuard {
     this.toClient(JSON.stringify(message));
   }
 
-  /** Sets and reads back the policy. Returns why it failed, or null. */
-  private async enforce(sessionId: string): Promise<EnforceFailure | null> {
+  /**
+   * Sets and reads back the policy. Returns why it failed, or null. `opened` is the configuration the session
+   * response advertised, if it carried any.
+   */
+  private async enforce(sessionId: string, opened?: unknown): Promise<EnforceFailure | null> {
     const { policy, evidence } = this;
     const steps: Array<{ configId: string; value: string; readBack: boolean }> = [
       { configId: "mode", value: policy.approvalMode, readBack: true },
@@ -410,7 +433,16 @@ export class AcpWireGuard {
       ...(policy.thinking ? [{ configId: "thinking", value: policy.thinking, readBack: true }] : []),
       { configId: "max_turns", value: String(policy.maxTurns), readBack: false },
     ];
+    // What Vibe offered before the step that follows: it takes any thinking value and adds it to the list it returns, so
+    // the readback alone cannot tell a typo from a level. The model that was just set decides which levels exist.
+    let offered: unknown = opened;
     for (const step of steps) {
+      if (step.configId === "thinking") {
+        const levels = offeredValues(offered, "thinking");
+        if (levels && !levels.includes(step.value)) {
+          return { reason: `Vibe offers thinking ${levels.join(", ").slice(0, 200)}, not ${step.value}`, unanswered: false };
+        }
+      }
       const response = await this.guardRequest("session/set_config_option", { sessionId, configId: step.configId, value: step.value });
       const error = record(response.error);
       if (error) {
@@ -432,6 +464,7 @@ export class AcpWireGuard {
       } else {
         evidence.applied.maxTurns = policy.maxTurns;
       }
+      offered = record(response.result)?.configOptions ?? offered;
     }
     return null;
   }

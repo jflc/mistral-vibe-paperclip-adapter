@@ -111,6 +111,82 @@ test("model and thinking are applied and read back when configured", async () =>
   assert.deepEqual(w.evidence.applied, { mode: "ask", model: "small", thinking: "low", maxTurns: 5 });
 });
 
+/** Answers the guard's requests as Vibe 3.2.8 does: any thinking value is taken, and listed among the levels afterwards. */
+function agentOffering(w: ReturnType<typeof wire>, levels: unknown[], state: Record<string, string>) {
+  return () => {
+    for (const request of w.toAgent.splice(0)) {
+      if (request.method !== "session/set_config_option") continue;
+      state[request.params.configId] = request.params.value;
+      const listed = levels.length > 0 && !JSON.stringify(levels).includes(`"${state.thinking}"`) ? [...levels, { value: state.thinking, name: state.thinking }] : levels;
+      // An agent that lists no levels sends no list at all.
+      w.agent({ id: request.id, result: { configOptions: [{ id: "mode", currentValue: state.mode }, { id: "thinking", currentValue: state.thinking, ...(listed.length > 0 ? { options: listed } : {}) }] } });
+    }
+  };
+}
+
+test("a thinking level that Vibe does not offer is refused, though Vibe takes it and reads it back", async () => {
+  const w = wire({ thinking: "hgih" });
+  const state: Record<string, string> = { mode: "accept-edits", thinking: "high" };
+  const settle = agentOffering(w, ["low", "medium", "high"].map((value) => ({ value, name: value })), state);
+  await establish(w);
+  for (let i = 0; i < 3; i += 1) {
+    settle();
+    await nextTick();
+  }
+  assert.match(w.toClient.find((message) => message.id === 2)?.error.message, /Vibe offers thinking low, medium, high, not hgih/);
+  assert.equal(w.evidence.setupUnanswered, false, "Vibe was asked nothing it failed to answer: the configuration is what is wrong");
+  assert.equal(state.thinking, "high", "the level was never sent");
+  assert.equal(w.evidence.applied.thinking, null);
+  assert.equal(w.evidence.verifiedSessionId, null);
+  w.engine({ id: 9, method: "session/prompt", params: { sessionId: "S1", prompt: [] } });
+  assert.equal(w.evidence.promptForwarded, false, "no prompt reaches a session whose policy was refused");
+});
+
+test("a thinking level is accepted when Vibe offers it, in groups too, and when Vibe lists no levels", async () => {
+  for (const [label, levels] of [
+    ["flat", ["low", "medium", "high"].map((value) => ({ value, name: value }))],
+    ["grouped", [{ group: "levels", name: "Levels", options: ["low", "medium", "high"].map((value) => ({ value, name: value })) }]],
+    ["unlisted", []],
+  ] as const) {
+    const w = wire({ thinking: "low" });
+    const state: Record<string, string> = { mode: "accept-edits", thinking: "high" };
+    const settle = agentOffering(w, [...levels], state);
+    await establish(w);
+    for (let i = 0; i < 4; i += 1) {
+      settle();
+      await nextTick();
+    }
+    assert.equal(w.evidence.applied.thinking, "low", label);
+    assert.equal(w.evidence.verifiedSessionId, "S1", label);
+  }
+});
+
+test("the levels a model offers decide which thinking levels exist: the list is read after the model was set", async () => {
+  const w = wire({ model: "small", thinking: "off" });
+  const state: Record<string, string> = { mode: "accept-edits", model: "large", thinking: "high" };
+  const settle = () => {
+    for (const request of w.toAgent.splice(0)) {
+      if (request.method !== "session/set_config_option") continue;
+      state[request.params.configId] = request.params.value;
+      // The small model has a level that the large one lacks.
+      const levels = state.model === "small" ? ["off", "low"] : ["low", "medium", "high"];
+      w.agent({ id: request.id, result: { configOptions: [{ id: "mode", currentValue: state.mode }, { id: "model", currentValue: state.model }, { id: "thinking", currentValue: state.thinking, options: levels.map((value) => ({ value, name: value })) }] } });
+    }
+  };
+  // The session was opened on the large model, which does not know "off".
+  w.engine({ id: 1, method: "initialize", params: {} });
+  w.agent({ id: 1, result: { agentInfo: { version: "3.2.8" }, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } });
+  w.engine({ id: 2, method: "session/new", params: { cwd: "/w" } });
+  w.agent({ id: 2, result: { sessionId: "S1", configOptions: [{ id: "thinking", currentValue: "high", options: ["low", "medium", "high"].map((value) => ({ value, name: value })) }] } });
+  await nextTick();
+  for (let i = 0; i < 5; i += 1) {
+    settle();
+    await nextTick();
+  }
+  assert.equal(w.evidence.applied.thinking, "off");
+  assert.equal(w.evidence.verifiedSessionId, "S1");
+});
+
 test("the engine cannot change the mode or the limit after setup", () => {
   const w = wire();
   w.engine({ id: 5, method: "session/set_mode", params: { sessionId: "S1", modeId: "auto-approve" } });

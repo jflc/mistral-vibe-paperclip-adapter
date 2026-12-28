@@ -44,7 +44,7 @@ export interface AcpSettings extends AcpSupport {
 export function checkAcpSupport(config: VibeAdapterConfig, raw: Record<string, unknown>): AcpSupport {
   const acpCommand = asString(raw.acpCommand, "vibe-acp").trim() || "vibe-acp";
   if (!isValidAcpCommand(acpCommand)) {
-    throw new Error("acpCommand must be a command name or an absolute path without spaces or quotes");
+    throw new Error("acpCommand must be a command name or an absolute path made only of letters, digits and the characters . _ / + -");
   }
   if (!(APPROVAL_MODES as readonly string[]).includes(config.approvalPolicy)) {
     throw new Error(`approvalPolicy "${config.approvalPolicy}" is not available over ACP (Vibe's ACP sessions support: ${APPROVAL_MODES.join(", ")})`);
