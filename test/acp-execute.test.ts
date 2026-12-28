@@ -543,6 +543,52 @@ test("a skill-sync queue wait ends at the run's deadline", async (t) => {
   assert.equal((await fakeLog(harness)).filter((entry) => entry.ev === "spawn").length, 0);
 });
 
+test("an error that surfaces after the host cancelled a run that never started an agent is the cancellation, and replay stays safe", async (t) => {
+  const harness = await makeAcpHarness(t);
+  // Without an explicit home the run creates its dedicated one and says so in the log.
+  delete harness.config.vibeHome;
+  const controller = new AbortController();
+  const { result } = await runAcp(harness, {
+    signal: controller.signal,
+    onLog: async (_stream, chunk) => {
+      if (!chunk.includes("Using dedicated Vibe home")) return;
+      controller.abort();
+      throw new Error("the host's log sink failed");
+    },
+  });
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.errorFamily, null);
+  assert.deepEqual(result.executionRecovery, { kind: "bootstrap", providerWorkStarted: false });
+  assert.equal((result.resultJson as { executionCancellation?: { state?: string } }).executionCancellation?.state, "acknowledged");
+  assert.equal(spawns(await fakeLog(harness)).length, 0);
+});
+
+test("an error that surfaces after the host cancelled a run whose agent had started is the cancellation, with no replay", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const first = await runAcp(harness, { runId: "run-1" });
+  await fs.rm(path.join(harness.vibeHome, "fake-sessions"), { recursive: true, force: true });
+  const spawnedBefore = spawns(await fakeLog(harness)).length;
+  const controller = new AbortController();
+  const { result } = await runAcp(harness, {
+    runId: "run-2",
+    sessionParams: first.result.sessionParams ?? null,
+    signal: controller.signal,
+    // The missing session is noticed after the first agent ran; the log of the fresh start fails as the cancel arrives.
+    onLog: async (_stream, chunk) => {
+      if (!chunk.includes("starting a fresh session")) return;
+      controller.abort();
+      throw new Error("the host's log sink failed");
+    },
+  });
+  assert.ok(spawns(await fakeLog(harness)).length > spawnedBefore, "an agent had started");
+  assert.equal(result.errorCode, "cancelled");
+  assert.equal(result.errorFamily, null);
+  assert.equal(result.executionRecovery, undefined);
+  assert.equal(result.clearSession, false);
+  assert.equal((result.resultJson as { executionCancellation?: { state?: string } }).executionCancellation?.state, "acknowledged");
+  assert.equal(prompts(await fakeLog(harness)).length, 1, "no prompt reached the replacement session");
+});
+
 test("a credential the model spells out in two output pieces is redacted in the host log", async () => {
   const secret = "sk-split-credential-0123456789";
   const seen: string[] = [];

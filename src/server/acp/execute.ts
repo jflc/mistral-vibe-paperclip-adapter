@@ -135,20 +135,40 @@ function setupError(error: unknown, redact: (text: string) => string): AdapterEx
   };
 }
 
-/** Stopped before the engine started anything: replay is safe. */
-function stoppedBeforeStart(timedOut: boolean, timeoutSec: number): AdapterExecutionResult {
+/** The host's stop request, completed. */
+const acknowledgedStop = (forced: boolean) => ({ executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString(), forced } });
+
+/** A run that was stopped (by the deadline or the host) and returned no outcome of its own. */
+function stoppedResult(timedOut: boolean, timeoutSec: number, cancelMessage: string, extra: Partial<AdapterExecutionResult>): AdapterExecutionResult {
   return {
     exitCode: null,
     signal: null,
     timedOut,
     errorCode: timedOut ? "vibe_timeout" : "cancelled",
-    errorMessage: timedOut ? `Vibe timed out after ${timeoutSec} seconds` : "Stopped before provider startup",
+    errorMessage: timedOut ? `Vibe timed out after ${timeoutSec} seconds` : cancelMessage,
     errorFamily: null,
-    executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-    // No process of this run exists yet, so a cancel is complete as it is acknowledged (as the CLI engine and the shared engine do).
-    ...(timedOut ? {} : { resultJson: { executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString(), forced: false } } }),
+    ...extra,
     clearSession: false,
   };
+}
+
+/** Stopped before the engine started anything: replay is safe. */
+function stoppedBeforeStart(timedOut: boolean, timeoutSec: number): AdapterExecutionResult {
+  // No process of this run exists yet, so a cancel is complete as it is acknowledged (as the CLI engine and the shared engine do).
+  return stoppedResult(timedOut, timeoutSec, "Stopped before provider startup", {
+    executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    ...(timedOut ? {} : { resultJson: acknowledgedStop(false) }),
+  });
+}
+
+/**
+ * An error surfaced once the run was already stopped, after an agent had started:
+ * the stop is what the run reports (as the CLI engine's `execute` does), not a
+ * setup error. A prompt may have reached Vibe, so no replay is authorized, and the
+ * stop is acknowledged only when the host asked for it and every process is gone.
+ */
+function stoppedAfterStart(timedOut: boolean, timeoutSec: number, acknowledged: boolean, forced: boolean): AdapterExecutionResult {
+  return stoppedResult(timedOut, timeoutSec, "Run cancelled by operator", !timedOut && acknowledged ? { resultJson: acknowledgedStop(forced) } : {});
 }
 
 /** How the engine reports the run's timeout: it was given none, because the adapter keeps the one deadline itself. */
@@ -198,8 +218,12 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
   redaction.redact = redactor(secretValues(host, config));
   const settings = readAcpSettings(config, ctx.config, scope);
   const deadline = startDeadline(ctx.signal, config.timeoutSec);
+  const stopped = () => deadline.signal.aborted;
+  // Declared ahead of the run so that an error which surfaces after a stop can tell whether any agent was ever started.
+  let agentStarted = false;
+  const agentGroups = new Set<number>();
+  const leftovers: ReapReport = { found: 0, forced: 0, survivors: 0 };
   try {
-    const stopped = () => deadline.signal.aborted;
     if (stopped()) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
     await ensureAbsoluteDirectory(config.cwd);
     await ensurePrivateStateDir(settings.stateDir);
@@ -237,8 +261,6 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
     const { runtimeMcp: _runtimeMcp, onCancellationReady: _cancellationReady, context: hostContext, ...base } = ctx;
     const { paperclipWorkspace: _workspace, paperclipWorkspaces: _workspaces, ...context } = hostContext;
 
-    const agentGroups = new Set<number>();
-    const leftovers: ReapReport = { found: 0, forced: 0, survivors: 0 };
     // Whatever the agent's tools left behind goes with its attempt. Reaping
     // right after it, not at the end of the run, keeps the group id with the
     // agent that owned it: once a group is empty its id can be handed to an
@@ -263,7 +285,10 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
         createRuntime: guardedRuntimeFactory(createAcpRuntime, {
           evidence,
           launchEnv: launch.env,
-          onAgentSpawn: (pid) => agentGroups.add(pid),
+          onAgentSpawn: (pid) => {
+            agentStarted = true;
+            agentGroups.add(pid);
+          },
           // A group that is empty once its agent is gone has nothing to reap, and
           // its id may be handed to an unrelated process before the attempt ends.
           onAgentExit: (pid) => {
@@ -337,7 +362,7 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
           // The engine finished that attempt without seeing the stop, so it acknowledged nothing. Its agent is gone and the
           // leftovers were stopped with it (the result mapper withholds the acknowledgement if any survived).
           const result = hostCancelled && outcome.result.resultJson?.executionCancellation === undefined
-            ? { ...outcome.result, resultJson: { ...outcome.result.resultJson, executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString(), forced: leftovers.forced > 0 } } }
+            ? { ...outcome.result, resultJson: { ...outcome.result.resultJson, ...acknowledgedStop(leftovers.forced > 0) } }
             : outcome.result;
           outcome = { ...outcome, result, deadlineTimedOut: deadline.timedOut, hostCancelled };
         } else {
@@ -372,6 +397,13 @@ async function executeAcpInternal(ctx: AdapterExecutionContext, redaction: RunRe
       recoveredSessionId,
       reaped: leftovers,
     }), redact);
+  } catch (error) {
+    // Abort-dominant, as the CLI engine's `execute`: once the run was stopped, an error that surfaces (a host callback that
+    // failed while it was being cancelled, an engine that threw on the abort) is the stop, not a configuration problem.
+    if (!stopped()) throw error;
+    // No agent ever started: nothing ran, so replay is safe.
+    if (!agentStarted) return stoppedBeforeStart(deadline.timedOut, config.timeoutSec);
+    return stoppedAfterStart(deadline.timedOut, config.timeoutSec, ctx.signal?.aborted === true && leftovers.survivors === 0, leftovers.forced > 0);
   } finally {
     deadline.dispose();
   }

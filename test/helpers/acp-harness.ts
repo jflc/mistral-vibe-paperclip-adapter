@@ -70,6 +70,8 @@ export interface RunOptions {
   context?: Record<string, unknown>;
   onSpawn?: (pid: number, meta: { pid: number; processGroupId: number | null }) => void;
   onCancellationReady?: () => Promise<void>;
+  /** Runs after the chunk is recorded; may throw, as a failing host log sink does. */
+  onLog?: (stream: string, chunk: string) => Promise<void> | void;
 }
 
 export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Promise<{ result: AdapterExecutionResult; logs: string[]; metas: unknown[] }> {
@@ -85,8 +87,9 @@ export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Pro
     ...(options.agentIdentity ? { agentIdentity: options.agentIdentity } : {}),
     signal: options.signal,
     onCancellationReady: options.onCancellationReady ?? (async () => {}),
-    onLog: async (_stream: string, chunk: string) => {
+    onLog: async (stream: string, chunk: string) => {
       logs.push(chunk);
+      await options.onLog?.(stream, chunk);
     },
     onMeta: async (meta: unknown) => void metas.push(meta),
     onSpawn: async (spawned: { pid: number; processGroupId: number | null }) => options.onSpawn?.(spawned.pid, spawned),
