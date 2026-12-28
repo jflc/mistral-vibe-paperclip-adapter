@@ -1250,6 +1250,9 @@ test("a known value that ends partway through a keyword keeps the keyword's mask
     [["abcda", "access-t"], "abcdaccess-token=followingValue1234567"],
     [["access-t"], "--access-token followingValue1234567"],
     [["abcdp", "pass"], "--abcdpassword followingValue1234567"],
+    [["passwo", "swor"], "--password followingValue1234567"],
+    [["passwo", "swor"], "password=followingValue1234567"],
+    [["abcdpasswo", "swor"], "--abcdpassword followingValue1234567"],
   ] as const) {
     const out = redactor(known)(text);
     assert.ok(!out.includes("followingValue1234567") && !out.includes("abcd") && !out.includes("access-t"), `${known.join("+")}: ${text} -> ${out}`);

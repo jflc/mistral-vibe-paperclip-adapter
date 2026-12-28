@@ -202,7 +202,7 @@ export function redactor(secrets: readonly string[]): Redactor {
   // A span can also end partway through a keyword (`access-t` before `oken`): the end of the span and the text after it
   // would still be a keyword for the patterns, so that end stays, behind a stand-in, until the patterns have run.
   let cut: string[] = [];
-  const masked = (span: string, following: string) => {
+  const masked = (span: string, following: string, keep = false): string | undefined => {
     if (following !== "") {
       for (let length = 1; length <= Math.min(span.length, MAX_TAIL_LENGTH); length += 1) {
         const kept = span.slice(span.length - length);
@@ -212,14 +212,16 @@ export function redactor(secrets: readonly string[]): Redactor {
         }
       }
     }
-    return "[redacted]";
+    return keep ? undefined : "[redacted]";
   };
   const swapFor = (filling: string | undefined, last: string, span: string, following: string) => {
     if (filling !== undefined && !tails.has(filling)) {
       if (sheltered.includes(filling)) return marker(sheltered.indexOf(filling));
-      return keywords.has(filling) ? span : masked(span, following);
+      return keywords.has(filling) ? span : masked(span, following)!;
     }
-    return keywords.has(last) ? tailMarker(last) + keptWord(last) : masked(span, following);
+    // A keyword-like value that ends the span keeps its own word, unless the span and the text after it
+    // form a longer keyword (`passwo` + `swor` before `d`), which is kept instead.
+    return keywords.has(last) ? masked(span, following, true) ?? tailMarker(last) + keptWord(last) : masked(span, following)!;
   };
   const swap = replaceOnce(values, swapFor);
   const before = sheltered.length === 0
