@@ -72,6 +72,8 @@ export interface RunOptions {
   onCancellationReady?: () => Promise<void>;
   /** Runs after the chunk is recorded; may throw, as a failing host log sink does. */
   onLog?: (stream: string, chunk: string) => Promise<void> | void;
+  /** Further fields of the host's execution context (for example `observability` or `runtimeTools`). */
+  extra?: Record<string, unknown>;
 }
 
 export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Promise<{ result: AdapterExecutionResult; logs: string[]; metas: unknown[] }> {
@@ -94,6 +96,7 @@ export async function runAcp(harness: AcpHarness, options: RunOptions = {}): Pro
     onMeta: async (meta: unknown) => void metas.push(meta),
     onSpawn: async (spawned: { pid: number; processGroupId: number | null }) => options.onSpawn?.(spawned.pid, spawned),
     ...(options.mcpServers ? { runtimeMcp: { getServers: () => options.mcpServers! } } : {}),
+    ...options.extra,
   } as unknown as AdapterExecutionContext;
   const result = await executeAcp(ctx);
   return { result, logs, metas };

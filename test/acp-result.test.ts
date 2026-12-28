@@ -76,6 +76,16 @@ test("a turn Vibe answered is not reported as a timeout because the deadline fir
   assert.equal(stopped.usageComplete, false);
 });
 
+test("a cancel that lands after the turn finished is not a clean exit", () => {
+  const answered = createEvidence();
+  Object.assign(answered, { verifiedSessionId: "S1", promptForwarded: true, stopReason: "end_turn" });
+  const out = mapAcpResult({ exitCode: 0, signal: null, timedOut: false }, input({ evidence: answered, hostCancelled: true }));
+  assert.equal(out.errorCode, "cancelled");
+  assert.notEqual(out.exitCode, 0, "a run reported as cancelled must not exit 0");
+  // An engine that already stopped without an exit code keeps it.
+  assert.equal(mapAcpResult({ exitCode: null, signal: null, timedOut: false }, input({ hostCancelled: true })).exitCode, null);
+});
+
 test("a stop is acknowledged only when nothing the agent started is left running", () => {
   const cancelled: AdapterExecutionResult = { exitCode: null, signal: null, timedOut: false, errorCode: "cancelled", resultJson: { executionCancellation: { state: "acknowledged", forced: false } } };
   const clean = mapAcpResult(cancelled, input({ hostCancelled: true }));

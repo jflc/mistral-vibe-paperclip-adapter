@@ -32,6 +32,16 @@ test("an existing state directory that others can read is made private", async (
   assert.equal((await fs.stat(stateDir)).mode & 0o077, 0);
 });
 
+test("a state directory that stays open to others after chmod is rejected, not trusted", async (t) => {
+  const harness = await makeAcpHarness(t);
+  const stateDir = await stateDirOf(harness.config);
+  await fs.mkdir(stateDir, { recursive: true, mode: 0o755 });
+  await fs.chmod(stateDir, 0o755);
+  // A mount that accepts chmod and changes nothing.
+  t.mock.method(fs, "chmod", async () => {});
+  await assert.rejects(ensurePrivateStateDir(stateDir), /stayed that way after chmod/);
+});
+
 test("a state directory reached through a symbolic link is rejected", async (t) => {
   const harness = await makeAcpHarness(t);
   const stateDir = await stateDirOf(harness.config);

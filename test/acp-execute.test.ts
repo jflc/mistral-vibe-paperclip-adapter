@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { redactedLog, redactLine, redactor, secretValues } from "../src/server/acp/redact.js";
+import { hostSecrets, redactedLog, redactLine, redactor, secretValues } from "../src/server/acp/redact.js";
 import { withSkillSyncLock } from "../src/server/skill-lock.js";
 import { fakeLog, makeAcpHarness, prompts, runAcp, spawns, type AcpHarness } from "./helpers/acp-harness.js";
 
@@ -678,6 +678,23 @@ test("a URL password is redacted as the URL writes it, percent-encoded or not, a
   const redact = redactor(secretValues([], { env }));
   const out = redact(`${env.DATABASE_URL} ${env.CACHE_URL} ${env.PLAIN_URL} and decoded p@ssw0rd!x`);
   for (const secret of ["p%40ssw0rd%21x", "100%sure-secret", "plainpass1", "p@ssw0rd!x"]) assert.ok(!out.includes(secret), `${secret} in ${out}`);
+});
+
+test("a host context that cannot be read is a failed run, not a rejection", async (t) => {
+  const harness = await makeAcpHarness(t);
+  // The exporter credentials are read before anything else: a malformed launch must still end as a result.
+  const { result } = await runAcp(harness, { extra: { observability: {} } });
+  assert.equal(result.errorCode, "vibe_adapter_setup_error");
+  assert.equal(result.errorFamily, "configuration");
+  assert.equal(result.exitCode, null);
+  assert.deepEqual(spawns(await fakeLog(harness)), [], "nothing was started");
+});
+
+test("the run-scoped tool token the host hands over is a known credential", () => {
+  const token = "runtime-tools-bearer-0123456789";
+  const known = hostSecrets({ runtimeTools: { bearerToken: token } } as never);
+  assert.ok(known.includes(token));
+  assert.equal(redactor(known)(`Authorization seen: ${token} end`).includes(token), false);
 });
 
 test("a setup failure after the config is read keeps the config's secrets out of its message", async (t) => {

@@ -200,10 +200,11 @@ interface RunRedaction {
 }
 
 export async function executeAcp(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
-  // What the host hands the run is known before anything can fail; the rest joins once the run's secrets are.
-  const host = hostSecrets(ctx);
-  const redaction: RunRedaction = { redact: redactor(host) };
+  // What the host hands the run joins once it is read; until then nothing is known, and reading it is part of the run, so a failure is a result.
+  const redaction: RunRedaction = { redact: redactor([]) };
   try {
+    const host = hostSecrets(ctx);
+    redaction.redact = redactor(host);
     return await executeAcpInternal(ctx, redaction, host);
   } catch (error) {
     return setupError(error, redaction.redact);

@@ -69,8 +69,8 @@ Set `executionEngine: "acp-experimental"` on an agent (default `"cli"`). Runs th
 
 ### 5. Evidence
 
-- `npm run check` (typecheck, 383 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
-- Fake tests: `test/acp-guard.test.ts` (30), `test/acp-execute.test.ts` (82), `test/acp-launch.test.ts` (10), `test/acp-contract.test.ts` (12), `test/acp-result.test.ts` (11), `test/acp-settings.test.ts` (6), `test/acp-probe.test.ts` (5).
+- `npm run check` (typecheck, 387 tests, build) passes; CI runs the same on Node 24.11.0 and 24 (exact-head CI status is on the PR).
+- Fake tests: `test/acp-guard.test.ts` (30), `test/acp-execute.test.ts` (84), `test/acp-launch.test.ts` (10), `test/acp-contract.test.ts` (12), `test/acp-result.test.ts` (12), `test/acp-settings.test.ts` (7), `test/acp-probe.test.ts` (5).
 - Real run: `test/real/acp-real-vibe.ts`, all scenarios pass (basic, policy, limits, tools, mcp, mcp-config, recovery, overlap, cancel, timeout, errors, home). Reproduce (needs `vibe-acp` 3.2.8 on `PATH`; the scrubbed environment is deliberate because the engine and Vibe read credentials from it):
 
   ```bash

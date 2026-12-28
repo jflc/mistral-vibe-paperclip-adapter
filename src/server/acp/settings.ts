@@ -105,6 +105,11 @@ export async function ensurePrivateStateDir(stateDir: string): Promise<void> {
       await fs.chmod(current, 0o700).catch((error: NodeJS.ErrnoException) => {
         throw stateDirError(stateDir, `${current} is accessible to other users and cannot be made private (${error.code ?? error.message})`);
       });
+      // A chmod that succeeds can still change nothing (some mounts ignore it), and this directory holds session records and the agent's stderr.
+      const tightened = await inspect(current);
+      if (!tightened || (tightened.mode & 0o077) !== 0) {
+        throw stateDirError(stateDir, `${current} is accessible to other users and stayed that way after chmod 0700`);
+      }
     }
   }
 }

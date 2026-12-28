@@ -16,9 +16,11 @@ export type Redactor = ((text: string) => string) & {
  * agent's identity key (the engine puts both into the agent's environment) and
  * the exporter credentials of a company's observability.
  */
-export function hostSecrets(ctx: Pick<AdapterExecutionContext, "authToken" | "agentIdentity" | "observability">): string[] {
+export function hostSecrets(ctx: Pick<AdapterExecutionContext, "authToken" | "agentIdentity" | "observability" | "runtimeTools">): string[] {
   return [
     ...(ctx.authToken ? [ctx.authToken] : []),
+    // Handed to the engine with the rest of the context, so a version that delivers it must find it redacted.
+    ...(ctx.runtimeTools?.bearerToken ? [ctx.runtimeTools.bearerToken] : []),
     ...(ctx.agentIdentity?.privateKeyPem ? [ctx.agentIdentity.privateKeyPem] : []),
     ...observabilitySecretValues(ctx.observability),
   ];
@@ -367,7 +369,7 @@ const CONTINUING_EVENTS = new Set(["acpx.status", "acpx.text_delta"]);
  * `JSON.stringify({ type: ... })`).
  */
 function endsOutput(chunk: string): boolean {
-  if (!chunk.startsWith('{"type":"acpx.')) return false;
+  if (!chunk.startsWith("{\"type\":\"acpx.")) return false;
   try {
     const type = (JSON.parse(chunk) as { type?: unknown }).type;
     return typeof type === "string" && !CONTINUING_EVENTS.has(type);

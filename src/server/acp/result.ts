@@ -61,7 +61,9 @@ export function mapAcpResult(result: AdapterExecutionResult, input: MapInput): A
   const deadlineStopped = input.deadlineTimedOut && !answered;
 
   if (input.hostCancelled) {
-    Object.assign(out, { errorCode: "cancelled", errorMessage: "Run cancelled by operator", errorFamily: null, timedOut: false });
+    // A cancel that lands after the turn finished (during the engine's cleanup) leaves the engine's exit code 0; a run
+    // reported as cancelled must not also read as a clean exit.
+    Object.assign(out, { exitCode: out.exitCode === 0 ? 1 : out.exitCode, errorCode: "cancelled", errorMessage: "Run cancelled by operator", errorFamily: null, timedOut: false });
   } else if (deadlineStopped) {
     Object.assign(out, { errorCode: "vibe_timeout", errorMessage: `Vibe timed out after ${config.timeoutSec} seconds`, errorFamily: null, timedOut: true });
   } else if (evidence.setupFailure) {
