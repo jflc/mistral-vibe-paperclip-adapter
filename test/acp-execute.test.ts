@@ -1097,6 +1097,17 @@ test("a vendor-shaped credential that ends in a keyword is replaced whole, at ev
   }
 });
 
+test("another configured value that is part of the stand-in word does not expose a value after a credential that ends in a keyword", () => {
+  const secret = "ghp_abcdefghijklmnop-privateSuffix-token";
+  for (const other of ["mark", "zqmark", "zq0z", "mark0zq", "zqma", "rk0z"]) {
+    const redact = redactor(secretValues([], { env: { API_TOKEN: secret, DB_PASSWORD: other } }));
+    for (const text of [`--${secret} followingValue1234567`, `--${secret}=followingValue1234567`, `x ${secret}=followingValue1234567`, secret]) {
+      const out = redact(text);
+      assert.ok(!out.includes("followingValue1234567") && !out.includes("privateSuffix") && !out.includes("abcdefghijklmnop"), `${other}: ${out}`);
+    }
+  }
+});
+
 test("keyword-like known values are still replaced after the patterns", () => {
   for (const [known, text, value] of [["Bearer", "Authorization: Bearer abcdefghijklmnop123456", "abcdefghijklmnop123456"], ["pass", "mysql --password samplePrivateValue999", "samplePrivateValue999"], ["password", "mysql --password samplePrivateValue999", "samplePrivateValue999"]] as const) {
     assert.ok(!redactor([known])(text).includes(value), known);
