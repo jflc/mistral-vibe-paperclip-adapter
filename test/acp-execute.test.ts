@@ -562,6 +562,29 @@ test("a credential the model spells out in two output pieces is redacted in the 
   assert.ok(joined.includes("thinking") && joined.includes("[paperclip] plain line"));
 });
 
+test("log calls that overlap are written in the order they were made", async () => {
+  const seen: string[] = [];
+  let calls = 0;
+  // The first write is the slow one: a second call that does not wait for it would be written first.
+  const { log, flush } = redactedLog(async (_stream, chunk) => {
+    await new Promise((resolve) => setTimeout(resolve, calls++ === 0 ? 30 : 1));
+    seen.push(chunk);
+  }, redactor([]));
+  const delta = (text: string) => `${JSON.stringify({ type: "acpx.text_delta", text, channel: "output" })}\n`;
+  const first = "a".repeat(1500);
+  const second = "b".repeat(1500);
+  await Promise.all([log("stdout", delta(first)), log("stdout", delta(second))]);
+  await flush();
+  assert.equal(seen.map((line) => (JSON.parse(line) as { text: string }).text).join(""), first + second);
+  // A sink that fails once does not stop the calls behind it.
+  let failures = 1;
+  const flaky = redactedLog(async () => {
+    if (failures-- > 0) throw new Error("sink down");
+  }, redactor([]));
+  await assert.rejects(flaky.log("stderr", "one\n"), /sink down/);
+  await flaky.log("stderr", "two\n");
+});
+
 test("a credential the model spells out around a status line is still redacted in the host log", async () => {
   const secret = "sk-split-credential-0123456789";
   const seen: string[] = [];

@@ -399,14 +399,22 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
     }
   };
 
+  // The engine does not wait for one log call before it makes the next, and each call may wait on the sink: run in turn, so the text keeps its order and the held text is never read half-updated.
+  let queue: Promise<unknown> = Promise.resolve();
+  const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+    const run = queue.then(work);
+    queue = run.catch(() => undefined);
+    return run;
+  };
+
   return {
-    flush: async () => {
+    flush: () => inTurn(async () => {
       for (const [channel, delta] of [...deltas]) {
         deltas.delete(channel);
         if (delta.held) await line(delta.fields, redact(delta.held));
       }
-    },
-    log: async (stream, chunk) => {
+    }),
+    log: (stream, chunk) => inTurn(async () => {
       const delta = stream === "stdout" ? parseDelta(chunk) : null;
       if (!delta) {
         if (stream === "stdout" && endsOutput(chunk)) await release();
@@ -421,7 +429,7 @@ export function redactedLog(log: Log, redact: Redactor): { log: Log; flush: () =
       const settled = settle((before?.held ?? "") + next.text, keepLength, redact);
       deltas.set(channel, { fields: delta.fields, held: settled.held, skipping: next.skipping || settled.skipping });
       if (settled.out) await line(delta.fields, settled.out);
-    },
+    }),
   };
 }
 
